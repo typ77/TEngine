@@ -1,12 +1,7 @@
 #if UNITASK_YOOASSET_SUPPORT
-#if UNITY_2020_1_OR_NEWER && ! UNITY_2021
-#define UNITY_2020_BUG
-#endif
-
 using System;
-using System.Runtime.CompilerServices;
+using System.Threading;
 using YooAsset;
-using static Cysharp.Threading.Tasks.Internal.Error;
 
 namespace Cysharp.Threading.Tasks
 {
@@ -16,62 +11,83 @@ namespace Cysharp.Threading.Tasks
         {
             return ToUniTask(handle).GetAwaiter();
         }
-        public static UniTask ToUniTask(this HandleBase handle, IProgress<float> progress = null, PlayerLoopTiming timing = PlayerLoopTiming.Update)
-        {
-            ThrowArgumentNullException(handle, nameof(handle));
 
-            if (!handle.IsValid)
+        public static UniTask WithCancellation(this HandleBase handle, CancellationToken cancellationToken, bool cancelImmediately = false)
+        {
+            return ToUniTask(handle, cancellationToken: cancellationToken, cancelImmediately: cancelImmediately);
+        }
+
+        public static UniTask ToUniTask(this HandleBase handle, IProgress<float> progress = null, PlayerLoopTiming timing = PlayerLoopTiming.Update, CancellationToken cancellationToken = default, bool cancelImmediately = false)
+        {
+            if (cancellationToken.IsCancellationRequested) return UniTask.FromCanceled(cancellationToken);
+
+            // 注意：句柄已被释放（Release 后 Provider 置空）时 Status 恒为 None、IsDone 恒为 true，无法区分成败，按完成处理（与旧版一致）
+            if (!handle.IsValid || handle.IsDone)
             {
+                // 快路径：未释放且已完成的句柄可查真实状态，失败必须向上抛异常，禁止把失败吞成成功
+                if (handle.IsValid && handle.Status == EOperationStatus.Failed)
+                    return UniTask.FromException(new InvalidOperationException(handle.Error));
                 return UniTask.CompletedTask;
             }
 
-            return new UniTask(
-                HandleBaserConfiguredSource.Create(handle, timing, progress, out var token),
-                token
-            );
+            return new UniTask(HandleBaseConfiguredSource.Create(handle, timing, progress, cancellationToken, cancelImmediately, out var token), token);
         }
 
-        sealed class HandleBaserConfiguredSource : IUniTaskSource, IPlayerLoopItem, ITaskPoolNode<HandleBaserConfiguredSource>
+        sealed class HandleBaseConfiguredSource : IUniTaskSource, IPlayerLoopItem, ITaskPoolNode<HandleBaseConfiguredSource>
         {
-            private static TaskPool<HandleBaserConfiguredSource> _pool;
-            private HandleBaserConfiguredSource _nextNode;
-            private readonly Action<HandleBase> _continuationAction;
-            private HandleBase _handle;
-            private IProgress<float> _progress;
-            private bool _completed;
-            private UniTaskCompletionSourceCore<AsyncUnit> _core;
+            static TaskPool<HandleBaseConfiguredSource> pool;
+            HandleBaseConfiguredSource nextNode;
+            public ref HandleBaseConfiguredSource NextNode => ref nextNode;
 
-            public ref HandleBaserConfiguredSource NextNode => ref _nextNode;
-
-            static HandleBaserConfiguredSource()
+            static HandleBaseConfiguredSource()
             {
-                TaskPool.RegisterSizeGetter(typeof(HandleBaserConfiguredSource), () => _pool.Size);
+                TaskPool.RegisterSizeGetter(typeof(HandleBaseConfiguredSource), () => pool.Size);
             }
 
-            HandleBaserConfiguredSource() { _continuationAction = Continuation; }
+            HandleBase handle;
+            CancellationToken cancellationToken;
+            CancellationTokenRegistration cancellationTokenRegistration;
+            IProgress<float> progress;
+            bool cancelImmediately;
+            bool completed;
 
-            public static IUniTaskSource Create(HandleBase handle, PlayerLoopTiming timing, IProgress<float> progress, out short token)
+            UniTaskCompletionSourceCore<AsyncUnit> core;
+
+            HandleBaseConfiguredSource()
             {
-                if (!_pool.TryPop(out var result))
+            }
+
+            public static IUniTaskSource Create(HandleBase handle, PlayerLoopTiming timing, IProgress<float> progress, CancellationToken cancellationToken, bool cancelImmediately, out short token)
+            {
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    result = new HandleBaserConfiguredSource();
+                    return AutoResetUniTaskCompletionSource.CreateFromCanceled(cancellationToken, out token);
                 }
 
-                result._handle = handle;
-                result._progress = progress;
-                result._completed = false;
+                if (!pool.TryPop(out var result))
+                {
+                    result = new HandleBaseConfiguredSource();
+                }
+
+                result.handle = handle;
+                result.progress = progress;
+                result.cancellationToken = cancellationToken;
+                result.cancelImmediately = cancelImmediately;
+                result.completed = false;
+
+                if (cancelImmediately && cancellationToken.CanBeCanceled)
+                {
+                    result.cancellationTokenRegistration = cancellationToken.RegisterWithoutCaptureExecutionContext(state =>
+                    {
+                        var source = (HandleBaseConfiguredSource)state;
+                        source.HandleCanceled();
+                    }, result);
+                }
+
                 TaskTracker.TrackActiveTask(result, 3);
+                PlayerLoopHelper.AddAction(timing, result);
 
-                if (progress != null)
-                {
-                    PlayerLoopHelper.AddAction(timing, result);
-                }
-
-                // BUG 在 Unity 2020.3.36 版本测试中, IL2Cpp 会报 如下错误
-                // BUG ArgumentException: Incompatible Delegate Types. First is System.Action`1[[YooAsset.AssetHandle, YooAsset, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null]] second is System.Action`1[[YooAsset.OperationHandleBase, YooAsset, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null]]
-                // BUG 也可能报的是 Action '1' Action '1' 的 InvalidCastException
-                // BUG 此处不得不这么修改, 如果后续 Unity 修复了这个问题, 可以恢复之前的写法 
-#if UNITY_2020_BUG
+                // 注意：统一用强类型回调订阅 Handle.Completed，修复 IL2CPP 逆变委托崩溃
                 switch (handle)
                 {
                     case AssetHandle asset_handle:
@@ -83,137 +99,185 @@ namespace Cysharp.Threading.Tasks
                     case SubAssetsHandle sub_asset_handle:
                         sub_asset_handle.Completed += result.SubContinuation;
                         break;
-                    case RawFileHandle raw_file_handle:
-                        raw_file_handle.Completed += result.RawFileContinuation;
+                    case BundleFileHandle bundle_file_handle:
+                        bundle_file_handle.Completed += result.BundleFileContinuation;
                         break;
                     case AllAssetsHandle all_assets_handle:
                         all_assets_handle.Completed += result.AllAssetsContinuation;
                         break;
                 }
-#else
-                switch (handle)
-                {
-                    case AssetHandle asset_handle:
-                        asset_handle.Completed += result._continuationAction;
-                        break;
-                    case SceneHandle scene_handle:
-                        scene_handle.Completed += result._continuationAction;
-                        break;
-                    case SubAssetsHandle sub_asset_handle:
-                        sub_asset_handle.Completed += result._continuationAction;
-                        break;
-                    case RawFileHandle raw_file_handle:
-                        raw_file_handle.Completed += result._continuationAction;
-                        break;
-                    case AllAssetsHandle all_assets_handle:
-                        all_assets_handle.Completed += result._continuationAction;
-                        break;
-                }
-#endif
-                token = result._core.Version;
+
+                token = result.core.Version;
                 return result;
             }
 
-#if UNITY_2020_BUG
-            private void AssetContinuation(AssetHandle handle)
+            void AssetContinuation(AssetHandle firedHandle) => HandleCompleted(firedHandle);
+            void SceneContinuation(SceneHandle firedHandle) => HandleCompleted(firedHandle);
+            void SubContinuation(SubAssetsHandle firedHandle) => HandleCompleted(firedHandle);
+            void BundleFileContinuation(BundleFileHandle firedHandle) => HandleCompleted(firedHandle);
+            void AllAssetsContinuation(AllAssetsHandle firedHandle) => HandleCompleted(firedHandle);
+
+            /// <summary>
+            /// 事件回调路径的统一结算入口
+            /// </summary>
+            /// <remarks>
+            /// YooAsset 3.x 的 Completed 事件在成功与失败时都会触发（CompleteOperation 不区分成败），
+            /// 失败必须 TrySetException 向上抛出，否则会把加载失败吞成成功。
+            /// </remarks>
+            void HandleCompleted(HandleBase firedHandle)
             {
-                handle.Completed -= AssetContinuation;
-                BaseContinuation();
-            }
-            private void SceneContinuation(SceneHandle handle)
-            {
-                handle.Completed -= SceneContinuation;
-                BaseContinuation();
-            }
-            private void SubContinuation(SubAssetsHandle handle)
-            {
-                handle.Completed -= SubContinuation;
-                BaseContinuation();
-            }
-            private void RawFileContinuation(RawFileHandle handle)
-            {
-                handle.Completed -= RawFileContinuation;
-                BaseContinuation();
-            }
-            private void AllAssetsContinuation(AllAssetsHandle handle)
-            {
-                handle.Completed -= AllAssetsContinuation;
-                BaseContinuation();
-            }
-#endif
-            [MethodImpl(MethodImplOptions.AggressiveInlining)]
-            private void BaseContinuation()
-            {
-                if (_completed)
+                // 身份守卫：实例回池复用后，旧句柄迟到的完成回调直接丢弃，防止误结算/误退订新任务
+                if (!ReferenceEquals(firedHandle, handle))
+                    return;
+
+                RemoveCompleted(firedHandle);
+
+                if (completed) return;
+
+                completed = true;
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    TryReturn();
+                    core.TrySetCanceled(cancellationToken);
+                }
+                else if (firedHandle.Status == EOperationStatus.Failed)
+                {
+                    core.TrySetException(new InvalidOperationException(firedHandle.Error));
                 }
                 else
                 {
-                    _completed = true;
-                    if (_handle.Status == EOperationStatus.Failed)
-                    {
-                        _core.TrySetException(new Exception(_handle.LastError));
-                    }
-                    else
-                    {
-                        _core.TrySetResult(AsyncUnit.Default);
-                    }
+                    core.TrySetResult(AsyncUnit.Default);
                 }
             }
-            private void Continuation(HandleBase _)
+
+            /// <summary>
+            /// 取消路径的统一结算入口
+            /// </summary>
+            void HandleCanceled()
             {
-                switch (_handle)
+                RemoveCompleted(handle);
+
+                if (completed) return;
+
+                completed = true;
+                core.TrySetCanceled(cancellationToken);
+            }
+
+            /// <summary>
+            /// 退订目标句柄的强类型 Completed 回调
+            /// </summary>
+            /// <remarks>
+            /// 句柄已释放（Release/Provider 销毁）时 Completed 事件访问器会抛 YooHandleInvalidException，
+            /// 因此先以 IsValid 守卫跳过；此时迟到的回调由 HandleCompleted 的身份守卫拦截。
+            /// </remarks>
+            void RemoveCompleted(HandleBase target)
+            {
+                if (target == null || !target.IsValid) return;
+
+                switch (target)
                 {
                     case AssetHandle asset_handle:
-                        asset_handle.Completed -= _continuationAction;
+                        asset_handle.Completed -= AssetContinuation;
                         break;
                     case SceneHandle scene_handle:
-                        scene_handle.Completed -= _continuationAction;
+                        scene_handle.Completed -= SceneContinuation;
                         break;
                     case SubAssetsHandle sub_asset_handle:
-                        sub_asset_handle.Completed -= _continuationAction;
+                        sub_asset_handle.Completed -= SubContinuation;
                         break;
-                    case RawFileHandle raw_file_handle:
-                        raw_file_handle.Completed -= _continuationAction;
+                    case BundleFileHandle bundle_file_handle:
+                        bundle_file_handle.Completed -= BundleFileContinuation;
                         break;
                     case AllAssetsHandle all_assets_handle:
-                        all_assets_handle.Completed -= _continuationAction;
+                        all_assets_handle.Completed -= AllAssetsContinuation;
                         break;
                 }
-
-                BaseContinuation();
-            }
-            private bool TryReturn()
-            {
-                TaskTracker.RemoveTracking(this);
-                _core.Reset();
-                _handle = default;
-                _progress = default;
-                return _pool.TryPush(this);
             }
 
-            public UniTaskStatus GetStatus(short token) => _core.GetStatus(token);
-            public void OnCompleted(Action<object> continuation, object state, short token)
+            public void GetResult(short token)
             {
-                _core.OnCompleted(continuation, state, token);
-            }
-            public void GetResult(short token) { _core.GetResult(token); }
-            public UniTaskStatus UnsafeGetStatus() => _core.UnsafeGetStatus();
-            public bool MoveNext()
-            {
-                if (_completed)
+                try
+                {
+                    core.GetResult(token);
+                }
+                finally
                 {
                     TryReturn();
+                }
+            }
+
+            public UniTaskStatus GetStatus(short token)
+            {
+                return core.GetStatus(token);
+            }
+
+            public UniTaskStatus UnsafeGetStatus()
+            {
+                return core.UnsafeGetStatus();
+            }
+
+            public void OnCompleted(Action<object> continuation, object state, short token)
+            {
+                core.OnCompleted(continuation, state, token);
+            }
+
+            public bool MoveNext()
+            {
+                if (completed)
+                {
                     return false;
                 }
 
-                if (_handle.IsValid)
+                if (cancellationToken.IsCancellationRequested)
                 {
-                    _progress?.Report(_handle.Progress);
+                    completed = true;
+                    RemoveCompleted(handle);
+                    core.TrySetCanceled(cancellationToken);
+                    return false;
+                }
+
+                if (handle == null || !handle.IsValid)
+                {
+                    // 句柄已释放：Status 恒为 None 无法区分成败，按完成处理（与旧版语义一致）
+                    completed = true;
+                    core.TrySetResult(AsyncUnit.Default);
+                    return false;
+                }
+
+                // 轮询兜底路径：Completed 事件若因竞态未触发，在此按真实状态结算，失败同样向上抛异常
+                if (handle.IsDone)
+                {
+                    completed = true;
+                    RemoveCompleted(handle);
+                    if (handle.Status == EOperationStatus.Failed)
+                    {
+                        core.TrySetException(new InvalidOperationException(handle.Error));
+                    }
+                    else
+                    {
+                        core.TrySetResult(AsyncUnit.Default);
+                    }
+                    return false;
+                }
+
+                if (progress != null && handle.IsValid)
+                {
+                    progress.Report(handle.Progress);
                 }
 
                 return true;
+            }
+
+            bool TryReturn()
+            {
+                TaskTracker.RemoveTracking(this);
+                // 防御性退订：回池清空 handle 引用前先退订，避免实例复用后旧句柄迟到回调误伤新任务
+                RemoveCompleted(handle);
+                core.Reset();
+                handle = default;
+                progress = default;
+                cancellationToken = default;
+                cancellationTokenRegistration.Dispose();
+                return pool.TryPush(this);
             }
         }
     }

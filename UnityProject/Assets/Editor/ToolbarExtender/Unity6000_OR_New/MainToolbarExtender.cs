@@ -340,7 +340,8 @@ public class MainToolbarDropdownPlayMode
         {
             enabled = !EditorApplication.isPlaying
         };
-        _resourceModeIndex = EditorPrefs.GetInt("EditorPlayMode");
+        // YooAsset 3.x EPlayMode 增加 None=0，EditorSimulateMode 从 1 开始，索引整体 +1
+        _resourceModeIndex = Mathf.Clamp(EditorPrefs.GetInt("EditorPlayModeV3") - 1, 0, _resourceModeNames.Length - 1);
         return m_btn;
     }
 
@@ -370,7 +371,8 @@ public class MainToolbarDropdownPlayMode
             {
                 _resourceModeIndex = i;
                 Debug.Log($"更改编辑器资源运行模式：{_resourceModeNames[_resourceModeIndex]}");
-                EditorPrefs.SetInt("EditorPlayMode", _resourceModeIndex);
+                // YooAsset 3.x EPlayMode 增加 None=0，EditorSimulateMode 从 1 开始，索引整体 +1
+                EditorPrefs.SetInt("EditorPlayModeV3", _resourceModeIndex + 1);
                 MainToolbar.Refresh(kElementPath);
             });
         }

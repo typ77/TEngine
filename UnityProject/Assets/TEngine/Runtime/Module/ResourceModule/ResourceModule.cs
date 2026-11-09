@@ -5,7 +5,7 @@ using System.Threading;
 using Cysharp.Threading.Tasks;
 using UnityEngine;
 using YooAsset;
-#if UNITY_WEBGL && WEIXINMINIGAME && !UNITY_EDITOR
+#if UNITY_WEBGL && (WEIXINMINIGAME || UNITY_WECHATMINIGAME) && !UNITY_EDITOR
 using WeChatWASM;
 #endif
 
@@ -120,15 +120,13 @@ namespace TEngine
         {
             // 初始化资源系统
             YooAssets.Initialize(new ResourceLogger());
-            YooAssets.SetOperationSystemMaxTimeSlice(Milliseconds);
+            YooAssets.SetAsyncOperationMaxTimeSlice(Milliseconds);
 
             // 创建默认的资源包
             string packageName = DefaultPackageName;
-            var defaultPackage = YooAssets.TryGetPackage(packageName);
-            if (defaultPackage == null)
+            if (!YooAssets.TryGetPackage(packageName, out var defaultPackage))
             {
                 defaultPackage = YooAssets.CreatePackage(packageName);
-                YooAssets.SetDefaultPackage(defaultPackage);
             }
 
             DefaultPackage = defaultPackage;
@@ -137,11 +135,12 @@ namespace TEngine
             SetObjectPoolModule(objectPoolManager);
         }
 
-        public async UniTask<InitializationOperation> InitPackage(string packageName, bool needInitMainFest = false)
+        public async UniTask<InitializePackageOperation> InitPackage(string packageName, bool needInitMainFest = false)
         {
 #if UNITY_EDITOR
             //编辑器模式使用。
-            EPlayMode playMode = (EPlayMode)UnityEditor.EditorPrefs.GetInt("EditorPlayMode");
+            //注意：YooAsset 3.x 的 EPlayMode 增加 None=0，与旧版整型值错位，使用新键名避免误读。
+            EPlayMode playMode = (EPlayMode)UnityEditor.EditorPrefs.GetInt("EditorPlayModeV3", (int)EPlayMode.EditorSimulateMode);
             Log.Warning($"Editor Module Used :{playMode}");
 #else
             //运行时使用。
@@ -150,7 +149,7 @@ namespace TEngine
 
             if (PackageMap.TryGetValue(packageName, out var resourcePackage))
             {
-                if (resourcePackage.InitializeStatus is EOperationStatus.Processing or EOperationStatus.Succeed)
+                if (resourcePackage.InitializeStatus is EOperationStatus.Processing or EOperationStatus.Succeeded)
                 {
                     Log.Error($"ResourceSystem has already init package : {packageName}");
                     return null;
@@ -162,8 +161,7 @@ namespace TEngine
             }
 
             // 创建资源包裹类
-            var package = YooAssets.TryGetPackage(packageName);
-            if (package == null)
+            if (!YooAssets.TryGetPackage(packageName, out var package))
             {
                 package = YooAssets.CreatePackage(packageName);
             }
@@ -171,26 +169,30 @@ namespace TEngine
             PackageMap[packageName] = package;
 
             // 编辑器下的模拟模式
-            InitializationOperation initializationOperation = null;
+            InitializePackageOperation initializationOperation = null;
             if (playMode == EPlayMode.EditorSimulateMode)
             {
-                var buildResult = EditorSimulateModeHelper.SimulateBuild(packageName);
+                var buildResult = EditorSimulateBuildInvoker.Build(packageName, (int)EBundleType.VirtualAssetBundle);
                 var packageRoot = buildResult.PackageRootDirectory;
-                var createParameters = new EditorSimulateModeParameters();
+                var createParameters = new EditorSimulateModeOptions();
                 createParameters.EditorFileSystemParameters = FileSystemParameters.CreateDefaultEditorFileSystemParameters(packageRoot);
                 createParameters.AutoUnloadBundleWhenUnused = AutoUnloadBundleWhenUnused;
-                initializationOperation = package.InitializeAsync(createParameters);
+                initializationOperation = package.InitializePackageAsync(createParameters);
             }
 
-            IDecryptionServices decryptionServices = CreateDecryptionServices();
+            IBundleDecryptor decryptionServices = CreateDecryptionServices();
 
             // 单机运行模式
             if (playMode == EPlayMode.OfflinePlayMode)
             {
-                var createParameters = new OfflinePlayModeParameters();
-                createParameters.BuildinFileSystemParameters = FileSystemParameters.CreateDefaultBuildinFileSystemParameters(decryptionServices);
+                var createParameters = new OfflinePlayModeOptions();
+                createParameters.BuiltinFileSystemParameters = FileSystemParameters.CreateDefaultBuiltinFileSystemParameters();
+                if (decryptionServices != null)
+                {
+                    createParameters.BuiltinFileSystemParameters.AddParameter(EFileSystemParameter.AssetBundleDecryptor, decryptionServices);
+                }
                 createParameters.AutoUnloadBundleWhenUnused = AutoUnloadBundleWhenUnused;
-                initializationOperation = package.InitializeAsync(createParameters);
+                initializationOperation = package.InitializePackageAsync(createParameters);
             }
 
             // 联机运行模式
@@ -198,38 +200,54 @@ namespace TEngine
             {
                 string defaultHostServer = HostServerURL;
                 string fallbackHostServer = FallbackHostServerURL;
-                IRemoteServices remoteServices = new RemoteServices(defaultHostServer, fallbackHostServer);
-                var createParameters = new HostPlayModeParameters();
-                createParameters.BuildinFileSystemParameters = FileSystemParameters.CreateDefaultBuildinFileSystemParameters(decryptionServices);
-                createParameters.CacheFileSystemParameters = FileSystemParameters.CreateDefaultCacheFileSystemParameters(remoteServices, decryptionServices);
+                IRemoteService remoteServices = new RemoteServices(defaultHostServer, fallbackHostServer);
+                var createParameters = new HostPlayModeOptions();
+                createParameters.BuiltinFileSystemParameters = FileSystemParameters.CreateDefaultBuiltinFileSystemParameters();
+                if (decryptionServices != null)
+                {
+                    createParameters.BuiltinFileSystemParameters.AddParameter(EFileSystemParameter.AssetBundleDecryptor, decryptionServices);
+                }
+                createParameters.CacheFileSystemParameters = FileSystemParameters.CreateDefaultSandboxFileSystemParameters(remoteServices);
+                if (decryptionServices != null)
+                {
+                    createParameters.CacheFileSystemParameters.AddParameter(EFileSystemParameter.AssetBundleDecryptor, decryptionServices);
+                }
                 createParameters.AutoUnloadBundleWhenUnused = AutoUnloadBundleWhenUnused;
-                initializationOperation = package.InitializeAsync(createParameters);
+                initializationOperation = package.InitializePackageAsync(createParameters);
             }
 
             // WebGL运行模式
             if (playMode == EPlayMode.WebPlayMode)
             {
-                var createParameters = new WebPlayModeParameters();
-                IWebDecryptionServices webDecryptionServices = CreateWebDecryptionServices();
+                var createParameters = new WebPlayModeOptions();
+                IBundleDecryptor webDecryptionServices = CreateWebDecryptionServices();
                 string defaultHostServer = HostServerURL;
                 string fallbackHostServer = FallbackHostServerURL;
-                IRemoteServices remoteServices = new RemoteServices(defaultHostServer, fallbackHostServer);
-#if UNITY_WEBGL && WEIXINMINIGAME && !UNITY_EDITOR
+                IRemoteService remoteServices = new RemoteServices(defaultHostServer, fallbackHostServer);
+#if UNITY_WEBGL && (WEIXINMINIGAME || UNITY_WECHATMINIGAME) && !UNITY_EDITOR
                 Log.Info("=======================WEIXINMINIGAME=======================");
                 // 注意：如果有子目录，请修改此处！
                 string packageRoot = $"{WeChatWASM.WX.env.USER_DATA_PATH}/__GAME_FILE_CACHE";
-                createParameters.WebServerFileSystemParameters = WechatFileSystemCreater.CreateFileSystemParameters(packageRoot, remoteServices, webDecryptionServices);
+                createParameters.WebNetworkFileSystemParameters = WechatFileSystemCreater.CreateFileSystemParameters(packageRoot, remoteServices, webDecryptionServices);
 #else
                 Log.Info("=======================UNITY_WEBGL=======================");
                 if (LoadResWayWebGL == LoadResWayWebGL.Remote)
                 {
-                    createParameters.WebRemoteFileSystemParameters = FileSystemParameters.CreateDefaultWebRemoteFileSystemParameters(remoteServices, webDecryptionServices);
+                    createParameters.WebNetworkFileSystemParameters = FileSystemParameters.CreateDefaultWebNetworkFileSystemParameters(remoteServices);
+                    if (webDecryptionServices != null)
+                    {
+                        createParameters.WebNetworkFileSystemParameters.AddParameter(EFileSystemParameter.AssetBundleDecryptor, webDecryptionServices);
+                    }
                 }
 
-                createParameters.WebServerFileSystemParameters = FileSystemParameters.CreateDefaultWebServerFileSystemParameters(webDecryptionServices);
+                createParameters.WebServerFileSystemParameters = FileSystemParameters.CreateDefaultWebServerFileSystemParameters();
+                if (webDecryptionServices != null)
+                {
+                    createParameters.WebServerFileSystemParameters.AddParameter(EFileSystemParameter.AssetBundleDecryptor, webDecryptionServices);
+                }
 #endif
                 createParameters.AutoUnloadBundleWhenUnused = AutoUnloadBundleWhenUnused;
-                initializationOperation = package.InitializeAsync(createParameters);
+                initializationOperation = package.InitializePackageAsync(createParameters);
             }
 
             await initializationOperation.ToUniTask();
@@ -241,10 +259,10 @@ namespace TEngine
                 // 2. 请求资源清单的版本信息
                 var requestPackageVersionOperation = package.RequestPackageVersionAsync();
                 await requestPackageVersionOperation;
-                if (requestPackageVersionOperation.Status == EOperationStatus.Succeed)
+                if (requestPackageVersionOperation.Status == EOperationStatus.Succeeded)
                 {
                     // 3. 传入的版本信息更新资源清单
-                    var updatePackageManifestAsync = package.UpdatePackageManifestAsync(requestPackageVersionOperation.PackageVersion);
+                    var updatePackageManifestAsync = package.LoadPackageManifestAsync(new LoadPackageManifestOptions(requestPackageVersionOperation.PackageVersion, 60));
                     await updatePackageManifestAsync;
                     if (updatePackageManifestAsync.Status == EOperationStatus.Failed)
                     {
@@ -263,7 +281,7 @@ namespace TEngine
         /// <summary>
         /// 创建解密服务。
         /// </summary>
-        private IDecryptionServices CreateDecryptionServices()
+        private IBundleDecryptor CreateDecryptionServices()
         {
             return EncryptionType switch
             {
@@ -276,7 +294,7 @@ namespace TEngine
         /// <summary>
         /// 创建Web解密服务。
         /// </summary>
-        private IWebDecryptionServices CreateWebDecryptionServices()
+        private IBundleDecryptor CreateWebDecryptionServices()
         {
             return EncryptionType switch
             {
@@ -317,7 +335,7 @@ namespace TEngine
             var package = string.IsNullOrEmpty(customPackageName)
                 ? YooAssets.GetPackage(DefaultPackageName)
                 : YooAssets.GetPackage(customPackageName);
-            return package.RequestPackageVersionAsync(appendTimeTicks, timeout);
+            return package.RequestPackageVersionAsync(new RequestPackageVersionOptions(appendTimeTicks, timeout));
         }
 
         public void SetRemoteServicesUrl(string defaultHostServer, string fallbackHostServer)
@@ -327,17 +345,17 @@ namespace TEngine
         }
 
         /// <summary>
-        /// 向网络端请求并更新清单
+        /// 向网络端请求并加载清单
         /// </summary>
         /// <param name="packageVersion">更新的包裹版本</param>
         /// <param name="timeout">超时时间（默认值：60秒）</param>
         /// <param name="customPackageName">指定资源包的名称。不传使用默认资源包</param>
-        public UpdatePackageManifestOperation UpdatePackageManifestAsync(string packageVersion, int timeout = 60, string customPackageName = "")
+        public LoadPackageManifestOperation UpdatePackageManifestAsync(string packageVersion, int timeout = 60, string customPackageName = "")
         {
             var package = string.IsNullOrEmpty(customPackageName)
                 ? YooAssets.GetPackage(this.DefaultPackageName)
                 : YooAssets.GetPackage(customPackageName);
-            return package.UpdatePackageManifestAsync(packageVersion, timeout);
+            return package.LoadPackageManifestAsync(new LoadPackageManifestOptions(packageVersion, timeout));
         }
 
         /// <summary>
@@ -361,23 +379,23 @@ namespace TEngine
                 package = YooAssets.GetPackage(customPackageName);
             }
 
-            Downloader = package.CreateResourceDownloader(DownloadingMaxNum, FailedTryAgain);
+            Downloader = package.CreateResourceDownloader(new ResourceDownloaderOptions(DownloadingMaxNum, FailedTryAgain));
             return Downloader;
         }
 
         /// <summary>
         /// 清理包裹未使用的缓存文件。
         /// </summary>
-        /// <param name="clearMode">文件清理方式。</param>
+        /// <param name="clearMode">文件清理方式（取值见 <see cref="ClearCacheMethods"/>）。</param>
         /// <param name="customPackageName">指定资源包的名称。不传使用默认资源包</param>
-        public ClearCacheFilesOperation ClearCacheFilesAsync(
-            EFileClearMode clearMode = EFileClearMode.ClearUnusedBundleFiles,
+        public ClearCacheOperation ClearCacheFilesAsync(
+            string clearMode = ClearCacheMethods.ClearUnusedBundleFiles,
             string customPackageName = "")
         {
             var package = string.IsNullOrEmpty(customPackageName)
                 ? YooAssets.GetPackage(DefaultPackageName)
                 : YooAssets.GetPackage(customPackageName);
-            return package.ClearCacheFilesAsync(clearMode);
+            return package.ClearCacheAsync(new ClearCacheOptions(clearMode));
         }
 
         /// <summary>
@@ -385,7 +403,7 @@ namespace TEngine
         /// </summary>
         /// <param name="customPackageName">指定资源包的名称。不传使用默认资源包</param>
         public void ClearAllBundleFiles(string customPackageName = "")
-            => ClearCacheFilesAsync(EFileClearMode.ClearAllBundleFiles, customPackageName);
+            => ClearCacheFilesAsync(ClearCacheMethods.ClearAllBundleFiles, customPackageName);
 
         #region 资源回收
 
@@ -414,7 +432,7 @@ namespace TEngine
             _assetPool.ReleaseAllUnused();
             foreach (var package in PackageMap.Values)
             {
-                if (package is { InitializeStatus: EOperationStatus.Succeed })
+                if (package is { InitializeStatus: EOperationStatus.Succeeded })
                 {
                     package.UnloadUnusedAssetsAsync();
                 }
@@ -433,7 +451,7 @@ namespace TEngine
 
             foreach (var package in PackageMap.Values)
             {
-                if (package is { InitializeStatus: EOperationStatus.Succeed })
+                if (package is { InitializeStatus: EOperationStatus.Succeeded })
                 {
                     package.UnloadAllAssetsAsync();
                 }
@@ -459,12 +477,12 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.IsNeedDownloadFromRemote(location);
+                return YooAssets.GetPackage(DefaultPackageName).GetDownloadSize(location) > 0;
             }
             else
             {
                 var package = YooAssets.GetPackage(packageName);
-                return package.IsNeedDownloadFromRemote(location);
+                return package.GetDownloadSize(location) > 0;
             }
         }
 
@@ -477,12 +495,12 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.IsNeedDownloadFromRemote(assetInfo);
+                return YooAssets.GetPackage(DefaultPackageName).GetDownloadSize(assetInfo) > 0;
             }
             else
             {
                 var package = YooAssets.GetPackage(packageName);
-                return package.IsNeedDownloadFromRemote(assetInfo);
+                return package.GetDownloadSize(assetInfo) > 0;
             }
         }
 
@@ -496,7 +514,7 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.GetAssetInfos(tag);
+                return YooAssets.GetPackage(DefaultPackageName).GetAssetInfos(tag);
             }
             else
             {
@@ -515,7 +533,7 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.GetAssetInfos(tags);
+                return YooAssets.GetPackage(DefaultPackageName).GetAssetInfos(tags);
             }
             else
             {
@@ -544,7 +562,7 @@ namespace TEngine
                     return assetInfo;
                 }
 
-                assetInfo = YooAssets.GetAssetInfo(location);
+                assetInfo = YooAssets.GetPackage(DefaultPackageName).GetAssetInfo(location);
                 _assetInfoMap[location] = assetInfo;
                 return assetInfo;
             }
@@ -610,12 +628,12 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.CheckLocationValid(location);
+                return YooAssets.GetPackage(DefaultPackageName).IsLocationValid(location);
             }
             else
             {
                 var package = YooAssets.GetPackage(packageName);
-                return package.CheckLocationValid(location);
+                return package.IsLocationValid(location);
             }
         }
 
@@ -641,7 +659,7 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.LoadAssetSync(location, assetType);
+                return YooAssets.GetPackage(DefaultPackageName).LoadAssetSync(location, assetType);
             }
 
             var package = YooAssets.GetPackage(packageName);
@@ -664,7 +682,7 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.LoadAssetAsync(location, assetType);
+                return YooAssets.GetPackage(DefaultPackageName).LoadAssetAsync(location, assetType);
             }
 
             var package = YooAssets.GetPackage(packageName);
@@ -857,6 +875,14 @@ namespace TEngine
                 return null;
             }
 
+            // 防御校验：失败句柄禁止注册进资产池，避免 null 对象永久污染同地址缓存
+            if (handle.Status == EOperationStatus.Failed)
+            {
+                _assetLoadingList.Remove(assetObjectKey);
+                handle.Dispose();
+                throw new GameFrameworkException($"Load asset '{location}' failed: {handle.Error}");
+            }
+
             assetObject = AssetObject.Create(assetObjectKey, handle.AssetObject, handle, this);
             _assetPool.Register(assetObject, true);
 
@@ -900,6 +926,14 @@ namespace TEngine
                 _assetLoadingList.Remove(assetObjectKey);
                 handle.Dispose();
                 return null;
+            }
+
+            // 防御校验：失败句柄禁止实例化，避免 AssetsReference.Instantiate(null) 空引用
+            if (handle.Status == EOperationStatus.Failed)
+            {
+                _assetLoadingList.Remove(assetObjectKey);
+                handle.Dispose();
+                throw new GameFrameworkException($"Load game object '{location}' failed: {handle.Error}");
             }
 
             GameObject gameObject = AssetsReference.Instantiate(handle.AssetObject as GameObject, parent, this).gameObject;
@@ -1168,7 +1202,7 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.LoadAssetSync(location, type);
+                return YooAssets.GetPackage(DefaultPackageName).LoadAssetSync(location, type);
             }
 
             var package = YooAssets.GetPackage(packageName);
@@ -1191,7 +1225,7 @@ namespace TEngine
         {
             if (string.IsNullOrEmpty(packageName))
             {
-                return YooAssets.LoadAssetAsync(location, assetType);
+                return YooAssets.GetPackage(DefaultPackageName).LoadAssetAsync(location, assetType);
             }
 
             var package = YooAssets.GetPackage(packageName);
@@ -1224,34 +1258,6 @@ namespace TEngine
                     }
                 }
             }
-        }
-
-        #endregion
-
-        #region 设置下载系统参数，自定义下载请求
-
-        /// <summary>
-        /// 设置下载系统参数，自定义下载请求。
-        /// </summary>
-        /// <param name="downloadSystemUnityWebRequest">自定义下载器的请求委托。<see cref="UnityWebRequestDelegate"/></param>
-        public void SetDownloadSystemUnityWebRequest(UnityWebRequestDelegate downloadSystemUnityWebRequest)
-        {
-            YooAssets.SetDownloadSystemUnityWebRequest(downloadSystemUnityWebRequest);
-        }
-
-        public UnityEngine.Networking.UnityWebRequest CustomWebRequester(string url)
-        {
-            var request = new UnityEngine.Networking.UnityWebRequest(url, UnityEngine.Networking.UnityWebRequest.kHttpVerbGET);
-            var authorization = GetAuthorization("Admin", "12345");
-            request.SetRequestHeader("AUTHORIZATION", authorization);
-            return request;
-        }
-
-        private string GetAuthorization(string userName, string password)
-        {
-            string auth = $"{userName}:{password}";
-            var bytes = System.Text.Encoding.GetEncoding("ISO-8859-1").GetBytes(auth);
-            return $"Basic {Convert.ToBase64String(bytes)}";
         }
 
         #endregion

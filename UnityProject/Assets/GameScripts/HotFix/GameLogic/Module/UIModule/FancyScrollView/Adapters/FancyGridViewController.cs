@@ -117,7 +117,7 @@ namespace GameLogic.UI.FancyScrollView
             ct.ThrowIfCancellationRequested();
             if (_cellPrefabHandle.Status == EOperationStatus.Failed)
             {
-                throw new InvalidOperationException($"Cell prefab load failed: {cellAssetLocation}, error: {_cellPrefabHandle.LastError}");
+                throw new InvalidOperationException($"Cell prefab load failed: {cellAssetLocation}, error: {_cellPrefabHandle.Error}");
             }
             _cellPrefab = _cellPrefabHandle.AssetObject as GameObject;
             if (_cellPrefab == null)

@@ -146,7 +146,8 @@ namespace TEngine.Editor.Inspector
                         if (selectedIndex != m_playModeIndex)
                         {
                             m_playModeIndex = selectedIndex;
-                            m_playMode.enumValueIndex = selectedIndex;
+                            // YooAsset 3.x 的 EPlayMode 增加 None=0，枚举名索引整体 +1
+                            m_playMode.enumValueIndex = selectedIndex + 1;
                         }
                     }
 
@@ -592,7 +593,7 @@ namespace TEngine.Editor.Inspector
         {
             List<string> packageNames = new List<string>();
 
-            foreach (var package in AssetBundleCollectorSettingData.Setting.Packages)
+            foreach (var package in BundleCollectorSettingData.Setting.Packages)
             {
                 packageNames.Add(package.PackageName);
             }
@@ -628,7 +629,8 @@ namespace TEngine.Editor.Inspector
 
         private void RefreshPlayModeNames()
         {
-            m_playModeIndex = m_playMode.enumValueIndex > 0 ? m_playMode.enumValueIndex : 0;
+            // YooAsset 3.x 的 EPlayMode 增加 None=0，枚举名索引整体 +1，None 视作编辑器模拟模式
+            m_playModeIndex = Mathf.Clamp(m_playMode.enumValueIndex - 1, 0, m_playModeNames.Length - 1);
             m_encryptionNameIndex = m_encryptionType.enumValueIndex > 0 ? m_encryptionType.enumValueIndex : 0;
         }
     }

@@ -30,7 +30,7 @@ namespace Procedure
         {
             // 1. 初始化资源包
             var initOp = await _resourceModule.InitPackage(_resourceModule.DefaultPackageName);
-            if (initOp.Status != EOperationStatus.Succeed)
+            if (initOp.Status != EOperationStatus.Succeeded)
             {
                 Log.Error("[ProcedureRedDotDemo] InitPackage failed: {0}", initOp.Error);
                 return;
@@ -38,7 +38,7 @@ namespace Procedure
 
             var versionOp = _resourceModule.RequestPackageVersionAsync();
             await versionOp.ToUniTask();
-            if (versionOp.Status != EOperationStatus.Succeed)
+            if (versionOp.Status != EOperationStatus.Succeeded)
             {
                 Log.Error("[ProcedureRedDotDemo] RequestPackageVersion failed: {0}", versionOp.Error);
                 return;
@@ -46,7 +46,7 @@ namespace Procedure
 
             var manifestOp = _resourceModule.UpdatePackageManifestAsync(versionOp.PackageVersion);
             await manifestOp.ToUniTask();
-            if (manifestOp.Status != EOperationStatus.Succeed)
+            if (manifestOp.Status != EOperationStatus.Succeeded)
             {
                 Log.Error("[ProcedureRedDotDemo] UpdatePackageManifest failed: {0}", manifestOp.Error);
                 return;

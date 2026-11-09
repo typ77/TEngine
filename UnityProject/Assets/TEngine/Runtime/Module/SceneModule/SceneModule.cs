@@ -36,7 +36,7 @@ namespace TEngine
                 SceneHandle subScene = iter.Current;
                 if (subScene != null)
                 {
-                    subScene.UnloadAsync();
+                    subScene.UnloadSceneAsync();
                 }
             }
 
@@ -44,6 +44,15 @@ namespace TEngine
             _subScenes.Clear();
             _handlingScene.Clear();
             _currentMainSceneName = string.Empty;
+        }
+
+        /// <summary>
+        /// 获取默认资源包。
+        /// </summary>
+        private ResourcePackage GetDefaultPackage()
+        {
+            var resourceModule = ModuleSystem.GetModule<IResourceModule>();
+            return YooAssets.GetPackage(resourceModule.DefaultPackageName);
         }
 
         /// <summary>
@@ -55,6 +64,7 @@ namespace TEngine
         /// <param name="priority">优先级</param>
         /// <param name="gcCollect">加载主场景是否回收垃圾。</param>
         /// <param name="progressCallBack">加载进度回调。</param>
+        /// <remarks>YooAsset 3.x 参数语义为 allowSceneActivation，与 suspendLoad 相反。</remarks>
         public async UniTask<Scene> LoadSceneAsync(string location, LoadSceneMode sceneMode = LoadSceneMode.Single, bool suspendLoad = false, uint priority = 100,
             bool gcCollect = true, Action<float> progressCallBack = null)
         {
@@ -71,9 +81,9 @@ namespace TEngine
                     throw new Exception($"Could not load subScene while already loaded. Scene: {location}");
                 }
 
-                subScene = YooAssets.LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, suspendLoad, priority);
+                subScene = GetDefaultPackage().LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, !suspendLoad, priority);
 
-                //Fix 这里前置，subScene.IsDone在UnSupendLoad之后才会是true
+                //Fix 这里前置，subScene.IsDone在场景激活（AllowSceneActivation）之后才会是true
                 _subScenes.Add(location, subScene);
 
                 if (progressCallBack != null)
@@ -102,7 +112,7 @@ namespace TEngine
 
                 _currentMainSceneName = location;
 
-                _currentMainScene = YooAssets.LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, suspendLoad, priority);
+                _currentMainScene = GetDefaultPackage().LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, !suspendLoad, priority);
 
                 if (progressCallBack != null)
                 {
@@ -155,7 +165,7 @@ namespace TEngine
                     return;
                 }
 
-                subScene = YooAssets.LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, suspendLoad, priority);
+                subScene = GetDefaultPackage().LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, !suspendLoad, priority);
 
                 subScene.Completed += handle =>
                 {
@@ -180,7 +190,7 @@ namespace TEngine
 
                 _currentMainSceneName = location;
 
-                _currentMainScene = YooAssets.LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, suspendLoad, priority);
+                _currentMainScene = GetDefaultPackage().LoadSceneAsync(location, sceneMode, LocalPhysicsMode.None, !suspendLoad, priority);
 
                 _currentMainScene.Completed += handle =>
                 {
@@ -252,7 +262,7 @@ namespace TEngine
             {
                 if (_currentMainScene != null)
                 {
-                    return _currentMainScene.UnSuspend();
+                    return _currentMainScene.AllowSceneActivation();
                 }
 
                 return false;
@@ -261,7 +271,7 @@ namespace TEngine
             _subScenes.TryGetValue(location, out SceneHandle subScene);
             if (subScene != null)
             {
-                return subScene.UnSuspend();
+                return subScene.AllowSceneActivation();
             }
 
             Log.Warning($"IsMainScene invalid location:{location}");
@@ -326,7 +336,7 @@ namespace TEngine
                     return false;
                 }
 
-                var unloadOperation = subScene.UnloadAsync();
+                var unloadOperation = subScene.UnloadSceneAsync();
 
                 if (progressCallBack != null)
                 {
@@ -375,7 +385,7 @@ namespace TEngine
                     return;
                 }
 
-                var unloadHandle = subScene.UnloadAsync();
+                var unloadHandle = subScene.UnloadSceneAsync();
                 unloadHandle.Completed += _ =>
                 {
                     _subScenes.Remove(location);

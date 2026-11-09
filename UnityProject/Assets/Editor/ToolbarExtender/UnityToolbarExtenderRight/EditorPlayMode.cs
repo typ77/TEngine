@@ -71,7 +71,8 @@ namespace TEngine
                 {
                     Debug.Log($"更改编辑器资源运行模式：{_resourceModeNames[selectedIndex]}");
                     _resourceModeIndex = selectedIndex;
-                    EditorPrefs.SetInt("EditorPlayMode", selectedIndex);
+                    // YooAsset 3.x EPlayMode 增加 None=0，EditorSimulateMode 从 1 开始，索引整体 +1
+                    EditorPrefs.SetInt("EditorPlayModeV3", selectedIndex + 1);
                 }
                 GUILayout.EndHorizontal();
             }

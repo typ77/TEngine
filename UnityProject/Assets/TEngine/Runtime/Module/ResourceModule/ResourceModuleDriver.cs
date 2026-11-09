@@ -72,7 +72,8 @@ namespace TEngine
             {
 #if UNITY_EDITOR
                 //编辑器模式使用。
-                return (EPlayMode)UnityEditor.EditorPrefs.GetInt("EditorPlayMode");
+                //注意：YooAsset 3.x 的 EPlayMode 增加 None=0，与旧版整型值错位，使用新键名避免误读。
+                return (EPlayMode)UnityEditor.EditorPrefs.GetInt("EditorPlayModeV3", (int)EPlayMode.EditorSimulateMode);
 #else
                 if (playMode == EPlayMode.EditorSimulateMode)
                 {

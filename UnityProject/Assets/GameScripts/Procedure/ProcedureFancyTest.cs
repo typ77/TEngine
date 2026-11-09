@@ -24,7 +24,7 @@ namespace Procedure
         {
             // 1. 初始化资源包
             var initOp = await _resourceModule.InitPackage(_resourceModule.DefaultPackageName);
-            if (initOp.Status != EOperationStatus.Succeed)
+            if (initOp.Status != EOperationStatus.Succeeded)
             {
                 Log.Error($"[ProcedureFancyTest] InitPackage failed: {initOp.Error}");
                 return;
@@ -34,7 +34,7 @@ namespace Procedure
             // 2. 获取清单版本号
             var versionOp = _resourceModule.RequestPackageVersionAsync();
             await versionOp.ToUniTask();
-            if (versionOp.Status != EOperationStatus.Succeed)
+            if (versionOp.Status != EOperationStatus.Succeeded)
             {
                 Log.Error($"[ProcedureFancyTest] RequestPackageVersion failed: {versionOp.Error}");
                 return;
@@ -44,7 +44,7 @@ namespace Procedure
             // 3. 更新清单
             var manifestOp = _resourceModule.UpdatePackageManifestAsync(versionOp.PackageVersion);
             await manifestOp.ToUniTask();
-            if (manifestOp.Status != EOperationStatus.Succeed)
+            if (manifestOp.Status != EOperationStatus.Succeeded)
             {
                 Log.Error($"[ProcedureFancyTest] UpdatePackageManifest failed: {manifestOp.Error}");
                 return;
