@@ -20,6 +20,16 @@ namespace TEngine.Editor.ExcelTool
         private string searchText = "";
         private Vector2 scrollPosition;
 
+        // ─── 排序 ───
+        private enum FileSortModeEnum
+        {
+            LastWriteTimeDesc,  // 按文件修改时间（新→旧）
+            FileNameAsc         // 按文件名
+        }
+
+        private FileSortModeEnum sortMode = FileSortModeEnum.LastWriteTimeDesc;
+        private const string SortModePrefsKey = "ExcelDataWindow.SortMode";
+
         // ─── 异步扫描状态 ───
         private HashSet<string> _pendingPaths = new();
         private Dictionary<string, int> _fileIndex = new();
@@ -43,6 +53,10 @@ namespace TEngine.Editor.ExcelTool
 
         private void OnEnable()
         {
+            var savedSortMode = EditorPrefs.GetInt(SortModePrefsKey, (int)FileSortModeEnum.LastWriteTimeDesc);
+            sortMode = Enum.IsDefined(typeof(FileSortModeEnum), savedSortMode)
+                ? (FileSortModeEnum)savedSortMode
+                : FileSortModeEnum.LastWriteTimeDesc;
             QuickRefresh();
             StartBackgroundScan();
         }
@@ -228,9 +242,20 @@ namespace TEngine.Editor.ExcelTool
                 foreach (var f in displayFiles)
                     foreach (var s in f.Sheets.Where(s => s.IsValid))
                         visibleSheetKeys.Add(MakeKey(f.FileName, s.Name));
-                return;
+            }
+            else
+            {
+                ApplySearchTextFilter();
             }
 
+            SortDisplayFiles();
+        }
+
+        /// <summary>
+        /// 搜索模式下按关键词过滤文件列表
+        /// </summary>
+        private void ApplySearchTextFilter()
+        {
             foreach (var f in allFiles)
             {
                 bool fileNameMatch = f.FileName.IndexOf(searchText, StringComparison.OrdinalIgnoreCase) >= 0;
@@ -260,6 +285,61 @@ namespace TEngine.Editor.ExcelTool
                         expandedStates[f.FilePath] = true;
                 }
             }
+        }
+
+        // ─── 排序逻辑 ───
+
+        /// <summary>
+        /// 按当前排序模式对文件列表排序
+        /// </summary>
+        private void SortDisplayFiles()
+        {
+            switch (sortMode)
+            {
+                case FileSortModeEnum.LastWriteTimeDesc:
+                    // 修改时间相同的时候按文件名排序，保证顺序稳定
+                    displayFiles.Sort((a, b) =>
+                    {
+                        int result = b.LastWriteTime.CompareTo(a.LastWriteTime);
+                        return result != 0 ? result : CompareFileName(a, b);
+                    });
+                    break;
+                case FileSortModeEnum.FileNameAsc:
+                    displayFiles.Sort(CompareFileName);
+                    break;
+            }
+        }
+
+        private static int CompareFileName(FileMetadata a, FileMetadata b)
+        {
+            var result = string.Compare(a.FileName, b.FileName, StringComparison.OrdinalIgnoreCase);
+            // 文件名相同（仅大小写差异）时按完整路径排序，保证顺序确定
+            return result != 0 ? result : string.Compare(a.FilePath, b.FilePath, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private string GetSortMenuText()
+            => sortMode == FileSortModeEnum.LastWriteTimeDesc ? "排序: 修改时间↓" : "排序: 文件名";
+
+        /// <summary>
+        /// 弹出排序方式选择菜单
+        /// </summary>
+        private void ShowSortMenu()
+        {
+            var menu = new GenericMenu();
+            menu.AddItem(new GUIContent("按修改时间（新→旧）"), sortMode == FileSortModeEnum.LastWriteTimeDesc,
+                () => SetSortMode(FileSortModeEnum.LastWriteTimeDesc));
+            menu.AddItem(new GUIContent("按文件名"), sortMode == FileSortModeEnum.FileNameAsc,
+                () => SetSortMode(FileSortModeEnum.FileNameAsc));
+            menu.ShowAsContext();
+        }
+
+        private void SetSortMode(FileSortModeEnum mode)
+        {
+            if (sortMode == mode) return;
+            sortMode = mode;
+            EditorPrefs.SetInt(SortModePrefsKey, (int)mode);
+            ApplySearchFilter();
+            Repaint();
         }
 
         private bool IsSheetVisible(string fileName, string sheetName)
@@ -423,6 +503,10 @@ namespace TEngine.Editor.ExcelTool
             GUILayout.BeginHorizontal(EditorStyles.toolbar);
             if (GUILayout.Button("刷新列表", EditorStyles.toolbarButton))
                 RefreshSheetList();
+
+            // 排序方式下拉菜单
+            if (GUILayout.Button(GetSortMenuText(), EditorStyles.toolbarButton, GUILayout.Width(120)))
+                ShowSortMenu();
 
             // 全选 checkbox（使用缓存）
             EditorGUI.BeginChangeCheck();

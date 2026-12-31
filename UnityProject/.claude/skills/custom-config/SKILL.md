@@ -14,7 +14,8 @@ description: TEngine 自研 Excel 配置表系统（Custom Config）使用规范
 - **生成数据**：`Assets/AssetRaw/Configs/Bytes/*.bytes`（YooAsset tag `Configs`）
 - **多语言**：`Configs/Language/Localization.xlsx` → `Assets/AssetRaw/Configs/LanguageBytes/Language_*.bytes`
 - **运行时入口**：`ConfigSystem.Instance`（单例），初始化在 `GameApp.StartGameLogic`
-- **导出菜单**：`Tools/配置表工具/生成全部数据(数据压缩)`；单表用 `数据生成窗口`
+- **导出菜单**：`Tools/配置表工具/生成全部数据(数据压缩)`；单表用 `数据生成窗口`；孤儿代码清理 `清理孤儿配置代码(.cs)`；验证工具在 `测试` 子菜单（往返测试/冒烟测试/组合索引验证）
+- **AI/脚本导表一律走静默 API**：`ExcelDataTool.ExportAllSilent()` / `ExportSheetsSilent("Goods.xlsx")` / `CleanOrphanConfigCodeSilent()`，不弹模态窗（MCP 安全），返回 `ExcelExportResult` 可断言；全量导出成功后自动清扫孤儿 bytes（.cs 不自动清，防业务/#if 引用误删）
 
 ## 命名规则（sheet 名驱动）
 
@@ -45,10 +46,12 @@ description: TEngine 自研 Excel 配置表系统（Custom Config）使用规范
 ## 常用命令
 
 ```
-# 导出全部（AI/脚本方式）
-Unity 菜单: Tools/配置表工具/生成全部数据(数据压缩)
-# 或 MCP: EditorApplication.ExecuteMenuItem 同上路径
-# 或反射: TEngine.Editor.ExcelTool.ExcelDataTool.BuildConfigBytes()
+# 导出全部（AI/脚本首选——静默无弹窗，2026-12 同步自源项目）
+TEngine.Editor.ExcelTool.ExcelDataTool.ExportAllSilent()          // 全量+孤儿bytes清扫
+TEngine.Editor.ExcelTool.ExcelDataTool.ExportSheetsSilent(new[]{"Goods.xlsx"})  // 按文件
+TEngine.Editor.ExcelTool.ExcelDataTool.CleanOrphanConfigCodeSilent()  // 清孤儿.cs+收缩注册表
+# 人工菜单: Tools/配置表工具/生成全部数据(数据压缩)（末尾弹结果窗）
+# 旧反射私有方法法已废弃，不要再走 CreateExportContext+LoadAllExcelData 反射
 ```
 
 ## 参考文档（按需加载）
@@ -68,3 +71,6 @@ Unity 菜单: Tools/配置表工具/生成全部数据(数据压缩)
 | GetItem 返回 null 且已报"配置X中不存在Key" | 确认主键值；表未加载时属时序现象，等 InitConfig 完成 |
 | 多语言串读出为空 | Language_*.bytes 未生成或语言枚举名不匹配（`Language_{枚举名}`） |
 | 导表弹"导表失败"对话框 | 详情看 Console；多为单元格格式/类型不匹配 |
+| 删表/改 sheet 名后旧 .cs 残留编译错 | 全量重导清孤儿 bytes；.cs 跑 `清理孤儿配置代码(.cs)` 菜单（先缩注册表再删类，防 CS0246） |
+| 表字段名是 C# 关键字（如 `class`） | 生成端自动 `@` 转义（2026-12 同步），可直接用 |
+| 改动导表写读逻辑后验证 | 跑 `Tools/配置表工具/测试/配置表往返测试(字段级校验)`，逐字段比对 Excel↔bytes |

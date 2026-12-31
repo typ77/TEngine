@@ -15,6 +15,8 @@ namespace TEngine.Editor.ExcelTool
         public string OutputPath { get; }
         public string LanguageFilePath { get; }
         public bool UseSharedCache { get; }
+        /// <summary>是否允许弹出模态对话框（自动化/MCP 静默导出设为 false，防止卡死）。</summary>
+        public bool ShowDialogs { get; set; } = true;
 
         // 核心数据
         public Dictionary<string, List<ConfigData[]>> DataDict { get; } = new();

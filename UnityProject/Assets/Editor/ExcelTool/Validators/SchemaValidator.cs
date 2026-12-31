@@ -47,6 +47,16 @@ namespace TEngine.Editor.ExcelTool
             }
         }
 
+        public static bool IsCSharpKeyword(string identifier)
+        {
+            return !string.IsNullOrEmpty(identifier) && CSharpKeywords.Contains(identifier);
+        }
+
+        public static string EscapeCSharpIdentifier(string identifier)
+        {
+            return IsCSharpKeyword(identifier) ? "@" + identifier : identifier;
+        }
+
         public static bool IsValidCSharpIdentifier(string value)
         {
             if (string.IsNullOrEmpty(value)) return false;

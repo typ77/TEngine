@@ -11,6 +11,21 @@ namespace TEngine.Editor.ExcelTool
         public bool Success => !HasErrors;
         public int TableCount { get; set; }
         public int GeneratedFileCount { get; set; }
+        public bool OrphanSweepExecuted { get; set; }
+        public int SweptOrphanBytesCount { get; set; }
+        public int SweptOrphanCodeCount { get; set; }
+        public List<string> SweptOrphanFiles { get; } = new List<string>();
+
+        public void Reset()
+        {
+            Issues.Clear();
+            TableCount = 0;
+            GeneratedFileCount = 0;
+            OrphanSweepExecuted = false;
+            SweptOrphanBytesCount = 0;
+            SweptOrphanCodeCount = 0;
+            SweptOrphanFiles.Clear();
+        }
 
         public void Error(string message, string filePath = null, string sheetName = null,
                            int row = -1, int col = -1, string fieldName = null)
@@ -46,7 +61,19 @@ namespace TEngine.Editor.ExcelTool
         {
             var errorCount = Issues.Count(i => i.Severity == IssueSeverity.Error);
             var warningCount = Issues.Count(i => i.Severity == IssueSeverity.Warning);
-            return $"导出完成: {TableCount} 表, {GeneratedFileCount} 文件, {errorCount} 错误, {warningCount} 警告";
+            if (OrphanSweepExecuted)
+            {
+                if (SweptOrphanCodeCount > 0)
+                {
+                    return $"导出完成: {TableCount} 表, {GeneratedFileCount} 文件, 清扫孤儿 bytes {SweptOrphanBytesCount} / 代码 {SweptOrphanCodeCount}, {errorCount} 错误, {warningCount} 警告";
+                }
+                return $"导出完成: {TableCount} 表, {GeneratedFileCount} 文件, 清扫孤儿 bytes {SweptOrphanBytesCount}（.cs 不自动清理）, {errorCount} 错误, {warningCount} 警告";
+            }
+            if (HasErrors)
+            {
+                return $"导出失败: {TableCount} 表, {GeneratedFileCount} 文件, 未做孤儿清扫, {errorCount} 错误, {warningCount} 警告";
+            }
+            return $"导出完成: {TableCount} 表, {GeneratedFileCount} 文件, 非全量导出，未做孤儿清扫, {errorCount} 错误, {warningCount} 警告";
         }
 
         public void LogAllToConsole()

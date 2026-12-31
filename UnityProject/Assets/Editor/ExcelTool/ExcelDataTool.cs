@@ -27,6 +27,43 @@ namespace TEngine.Editor.ExcelTool
         private const string UncompressedScriptFolder = "Editor/ExcelTool/Report/Generated";
 
         /// <summary>
+        /// 孤儿清扫显式保护白名单。
+        /// 这些表当前在表仓缺失 sheet，但仍有代码/平台链路引用其生成类——把它们加进来可避免被
+        /// 「清理孤儿配置代码(.cs)」误删。本项目暂无此类表，集合保持为空；
+        /// 待补表或下线后源项目式条目应从此集合移除。
+        /// </summary>
+        internal static readonly HashSet<string> ProtectedOrphanStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+        };
+
+        /// <summary>
+        /// 原子替换目标文件。目标存在时走 File.Replace（备份名 *.old.tmp 在 finally 删除）；
+        /// 目标不存在（新表/新文件）时走 File.Move。
+        /// </summary>
+        internal static void AtomicReplaceFile(string tempPath, string finalPath)
+        {
+            string backupPath = finalPath + ".old.tmp";
+            try
+            {
+                if (File.Exists(finalPath))
+                {
+                    File.Replace(tempPath, finalPath, backupPath);
+                }
+                else
+                {
+                    File.Move(tempPath, finalPath);
+                }
+            }
+            finally
+            {
+                if (File.Exists(backupPath))
+                {
+                    try { File.Delete(backupPath); } catch { }
+                }
+            }
+        }
+
+        /// <summary>
         /// 清理单次导表状态，防止跨次导出污染
         /// </summary>
         private static void ClearExportState(ExcelExportContext ctx)
@@ -37,6 +74,7 @@ namespace TEngine.Editor.ExcelTool
             ctx.SharedCacheInfos.Clear();
             ctx.CompoundIndexes.Clear();
             ctx.LocalizationService.Clear();
+            ctx.Result.Reset();
             ReadExcel.ClearTypeCache();
         }
 
@@ -57,15 +95,49 @@ namespace TEngine.Editor.ExcelTool
         }
 
         /// <summary>
-        /// 统一导出全部数据的私有入口，合并 ReLoadExcelData 和 BuildConfigBytes 的公共逻辑
+        /// 统一导出全部数据的私有入口，合并 ReLoadExcelData 和 BuildConfigBytes 的公共逻辑。
+        /// 仅自动清扫孤儿 bytes，不自动清扫 .cs 代码文件（.cs 可能被业务/#if 引用，由独立菜单清理）。
         /// </summary>
         private static void ExportAll(bool useSharedCache)
+            => ExportAllCore(useSharedCache, showDialogs: true, sweepBytesOrphans: true, sweepCodeOrphans: false);
+
+        /// <summary>
+        /// AI/自动化专用：全量导出（不弹任何模态对话框），返回结果对象可编程断言。
+        /// 走三阶段解耦（Write-All -> Gate J -> Sweep Bytes），不自动清扫 .cs 代码文件。
+        /// </summary>
+        public static ExcelExportResult ExportAllSilent(bool useSharedCache = true)
+            => ExportAllCore(useSharedCache, showDialogs: false, sweepBytesOrphans: true, sweepCodeOrphans: false);
+
+        private static ExcelExportResult ExportAllCore(bool useSharedCache, bool showDialogs, bool sweepBytesOrphans, bool sweepCodeOrphans)
         {
             var ctx = CreateExportContext(useSharedCache);
-            LoadAllExcelData(ctx, buildScript: true, buildBytes: true, buildLanguage: true);
-            ctx.Result.TableCount = ctx.DataDict.Count;
-            ctx.Result.LogAllToConsole();
-            ctx.Result.ShowDialog();
+            ctx.ShowDialogs = showDialogs;
+            try
+            {
+                LoadAllExcelDataCore(
+                    ctx,
+                    buildScript: true,
+                    buildBytes: true,
+                    buildLanguage: true,
+                    sweepBytesOrphans: sweepBytesOrphans,
+                    sweepCodeOrphans: sweepCodeOrphans);
+            }
+            catch (Exception e)
+            {
+                ctx.Result.Error(e.ToString());
+                Log.Error("[ExportAllCore] 全量导出异常中止，已跳过孤儿清扫: {0}", e);
+            }
+            finally
+            {
+                ctx.Result.TableCount = ctx.DataDict.Count;
+                ctx.Result.GeneratedFileCount = ctx.DataDict.Count;
+                ctx.Result.LogAllToConsole();
+                if (showDialogs)
+                {
+                    ctx.Result.ShowDialog();
+                }
+            }
+            return ctx.Result;
         }
 
         //[MenuItem("Tools/配置表工具/生成全部数据", false, 301)]
@@ -73,18 +145,173 @@ namespace TEngine.Editor.ExcelTool
 
         [MenuItem("Tools/配置表工具/生成全部数据(数据压缩)", false, 303)]
         public static void BuildConfigBytes() => ExportAll(useSharedCache: true);
-        
+
+        [MenuItem("Tools/配置表工具/清理孤儿配置代码(.cs)", false, 304)]
+        public static void CleanOrphanConfigCode() => SweepOrphanCodeCore(showDialogs: true);
+
+        /// <summary>
+        /// AI/自动化专用：独立清理孤儿配置代码(.cs)并同步收缩注册表（不弹模态确认窗）。
+        /// </summary>
+        public static ExcelExportResult CleanOrphanConfigCodeSilent() => SweepOrphanCodeCore(showDialogs: false);
+
+        private static ExcelExportResult SweepOrphanCodeCore(bool showDialogs)
+        {
+            var ctx = CreateExportContext(useSharedCache: true);
+            ctx.ShowDialogs = showDialogs;
+            try
+            {
+                ClearExportState(ctx);
+                bool loadOk = LoadExcelData(ctx);
+                if (!loadOk || ctx.DataDict.Count == 0 || ctx.Result.HasErrors)
+                {
+                    if (loadOk && ctx.DataDict.Count == 0)
+                    {
+                        ctx.Result.Error("未解析出任何有效配置表（DataDict 为空），已中止孤儿代码清理");
+                    }
+                    Log.Error("[CleanOrphanConfigCode] 加载失败或存在错误，已中止孤儿代码清理。");
+                    return ctx.Result;
+                }
+
+                var keepStems = new HashSet<string>(ctx.DataDict.Keys.Where(k => !string.IsNullOrEmpty(k)), StringComparer.OrdinalIgnoreCase);
+                var scriptFolder = Path.Combine(Application.dataPath, ExcelExportContext.ScriptFolder);
+                var uncFolder = Path.Combine(Application.dataPath, UncompressedScriptFolder);
+                var gameCandidates = CollectOrphanCodeCandidates(scriptFolder, keepStems, new[] { "Config.cs", "Item.cs" });
+                var uncCandidates = CollectOrphanCodeCandidates(uncFolder, keepStems, new[] { "Uncompressed.cs" });
+                var allCandidates = new List<string>(gameCandidates.Count + uncCandidates.Count);
+                allCandidates.AddRange(gameCandidates);
+                allCandidates.AddRange(uncCandidates);
+
+                if (allCandidates.Count == 0)
+                {
+                    Log.Info("[CleanOrphanConfigCode] 未发现可清理的孤儿配置代码(.cs)。");
+                    if (showDialogs)
+                    {
+                        EditorUtility.DisplayDialog("清理孤儿配置代码", "未发现可清理的孤儿配置代码(.cs)。\n（白名单保护表已跳过）", "确定");
+                    }
+                    return ctx.Result;
+                }
+
+                if (showDialogs)
+                {
+                    const int maxPreview = 25;
+                    var previewLines = allCandidates.Take(maxPreview).Select(Path.GetFileName).ToList();
+                    if (allCandidates.Count > maxPreview)
+                    {
+                        previewLines.Add($"...等共 {allCandidates.Count} 个文件");
+                    }
+                    string message =
+                        "注意：.cs 文件可能被业务代码或 #if 条件编译分支引用，清理前请确认无引用！\n" +
+                        $"（白名单保护表已跳过：{string.Join(", ", ProtectedOrphanStems)}）\n\n" +
+                        $"待清理文件（{allCandidates.Count} 个）：\n" +
+                        string.Join("\n", previewLines);
+
+                    if (!EditorUtility.DisplayDialog("确认清理孤儿配置代码(.cs)", message, "确认清理", "取消"))
+                    {
+                        Log.Info("[CleanOrphanConfigCode] 用户已取消清理。");
+                        return ctx.Result;
+                    }
+                }
+
+                SweepOrphanCodeAndRebuildRegistry(ctx, keepStems);
+                ctx.Result.OrphanSweepExecuted = true;
+                AssetDatabase.Refresh();
+            }
+            catch (Exception e)
+            {
+                ctx.Result.Error(e.ToString());
+                Log.Error("[CleanOrphanConfigCode] 清理异常: {0}", e);
+            }
+            finally
+            {
+                EditorUtility.ClearProgressBar();
+                ctx.Result.TableCount = ctx.DataDict.Count;
+                ctx.Result.LogAllToConsole();
+                if (showDialogs)
+                {
+                    var title = ctx.Result.HasErrors ? "清理孤儿配置代码失败" : "清理孤儿配置代码完成";
+                    var errCount = ctx.Result.Issues.Count(i => i.Severity == IssueSeverity.Error);
+                    var warnCount = ctx.Result.Issues.Count(i => i.Severity == IssueSeverity.Warning);
+                    EditorUtility.DisplayDialog(
+                        title,
+                        $"有效表: {ctx.Result.TableCount}, 清理孤儿代码: {ctx.Result.SweptOrphanCodeCount}, {errCount} 错误, {warnCount} 警告",
+                        "确定");
+                }
+            }
+            return ctx.Result;
+        }
+
         #endregion
+        /// <summary>
+        /// 严守反射契约：保持 4 参签名与重载数不变，供 Report 工具（ConfigRoundTripTest /
+        /// SharedCacheSavingsReport / UncompressedClassSmokeTest）反射调用，恒不清扫孤儿。
+        /// </summary>
         private static void LoadAllExcelData(ExcelExportContext ctx, bool buildScript = true, bool buildBytes = true, bool buildLanguage = true)
+            => LoadAllExcelDataCore(ctx, buildScript, buildBytes, buildLanguage, sweepBytesOrphans: false, sweepCodeOrphans: false);
+
+        /// <summary>
+        /// 三阶段全量导出内核：Write-All -> Gate J -> Sweep-All。
+        /// 返回是否通过闸门 J（加载成功、表清单非空、全部 bytes 落盘、ctx.Result 无错误）。
+        /// </summary>
+        private static bool LoadAllExcelDataCore(ExcelExportContext ctx, bool buildScript, bool buildBytes, bool buildLanguage, bool sweepBytesOrphans, bool sweepCodeOrphans)
         {
             try
             {
                 ClearExportState(ctx);
-                LoadExcelData(ctx);
+                bool loadOk = LoadExcelData(ctx);
+                if (!loadOk || ctx.DataDict.Count == 0)
+                {
+                    if (loadOk && ctx.DataDict.Count == 0)
+                    {
+                        ctx.Result.Error("未解析出任何有效配置表（DataDict 为空），已熔断中止，未执行写入或清扫");
+                    }
+                    Log.Error("[ExcelExport] 加载失败或表清单为空，已熔断中止（不清扫、不写代码）。");
+                    return false;
+                }
+
+                bool allBytesWritten = true;
                 if (buildScript || buildBytes || buildLanguage)
                 {
-                    BuildExcelData(ctx, buildScript, buildBytes, buildLanguage);
+                    allBytesWritten = BuildExcelData(ctx, buildScript, buildBytes, buildLanguage);
                 }
+
+                bool gateJ = loadOk && ctx.DataDict.Count > 0 && allBytesWritten && !ctx.Result.HasErrors;
+                if (sweepBytesOrphans || sweepCodeOrphans)
+                {
+                    if (!gateJ)
+                    {
+                        Log.Warning("[ExcelExport] 闸门 J 未通过（存在错误或未全部落盘），已跳过阶段 3 孤儿清扫。");
+                        return false;
+                    }
+
+                    if (ctx.UseSharedCache)
+                    {
+                        if (sweepBytesOrphans)
+                        {
+                            var outputPath = Path.Combine(Application.dataPath, Settings.UpdateSetting.ConfigOutPutPath);
+                            ConfigBinaryWriter.SweepOrphanBytes(outputPath, ctx.DataDict.Keys, ctx.Result, ProtectedOrphanStems);
+                        }
+                        if (sweepCodeOrphans)
+                        {
+                            SweepOrphanCodeAndRebuildRegistry(ctx, ctx.DataDict.Keys);
+                        }
+                        ctx.Result.OrphanSweepExecuted = true;
+                    }
+                    else
+                    {
+                        Log.Info("[ExcelExport] UseSharedCache=false（报告隔离输出目录），按门禁跳过孤儿清扫。");
+                    }
+
+                    EditorUtility.DisplayProgressBar("导表进度", "正在刷新资源...", 0.95f);
+                    AssetDatabase.Refresh();
+                    return gateJ;
+                }
+
+                if (buildScript || buildBytes || buildLanguage)
+                {
+                    EditorUtility.DisplayProgressBar("导表进度", "正在刷新资源...", 0.95f);
+                    AssetDatabase.Refresh();
+                }
+                return gateJ;
             }
             finally
             {
@@ -115,37 +342,43 @@ namespace TEngine.Editor.ExcelTool
                 ctx.NameToFileMap[configFilename] = filename;
             }
         }
-        
+
         private static void CreateDirectory(string directory)
         {
             // If the directory doesn't exist, create it.
             if (Directory.Exists(directory) == false)
                 Directory.CreateDirectory(directory);
         }
-        
-        public static void LoadExcelData(ExcelExportContext ctx)
+
+        public static bool LoadExcelData(ExcelExportContext ctx)
         {
             //检查导出目录是否存在
             if (string.IsNullOrEmpty(Settings.UpdateSetting.ConfigTablePath))
             {
-                //如果目录为空，则提示
-                Log.Error("请先设置配置表导出目录[ConfigTablePath]。");
-                SettingsService.OpenProjectSettings("Project/TEngine/UpdateSettings");
-                return;
+                const string msg = "请先设置配置表导出目录[ConfigTablePath]。";
+                ctx.Result.Error(msg);
+                Log.Error(msg);
+                if (ctx.ShowDialogs)
+                    SettingsService.OpenProjectSettings("Project/TEngine/UpdateSettings");
+                return false;
             }
             if (string.IsNullOrEmpty(Settings.UpdateSetting.ConfigOutPutPath))
             {
-                //如果目录为空，则提示
-                Log.Error("请先设置配置表导出目录[ConfigOutPutPath]。");
-                SettingsService.OpenProjectSettings("Project/TEngine/UpdateSettings");
-                return;
+                const string msg = "请先设置配置表导出目录[ConfigOutPutPath]。";
+                ctx.Result.Error(msg);
+                Log.Error(msg);
+                if (ctx.ShowDialogs)
+                    SettingsService.OpenProjectSettings("Project/TEngine/UpdateSettings");
+                return false;
             }
             if (string.IsNullOrEmpty(Settings.UpdateSetting.ConfigLanguagePath))
             {
-                //如果目录为空，则提示
-                Log.Error("请先设置配置表导出目录[ConfigLanguagePath]。");
-                SettingsService.OpenProjectSettings("Project/TEngine/UpdateSettings");
-                return;
+                const string msg = "请先设置配置表导出目录[ConfigLanguagePath]。";
+                ctx.Result.Error(msg);
+                Log.Error(msg);
+                if (ctx.ShowDialogs)
+                    SettingsService.OpenProjectSettings("Project/TEngine/UpdateSettings");
+                return false;
             }
 
             var inputPath = Path.Combine(Application.dataPath, Settings.UpdateSetting.ConfigTablePath);
@@ -160,8 +393,10 @@ namespace TEngine.Editor.ExcelTool
 
             if (files.Length == 0)
             {
-                Log.Error($"在 {inputPath} 目录下没有找到任何的Excel文件！请检查目录或路径是否正确");
-                return;
+                var msg = $"在 {inputPath} 目录下没有找到任何的Excel文件！请检查目录或路径是否正确";
+                ctx.Result.Error(msg);
+                Log.Error(msg);
+                return false;
             }
             //如果多语言目录下不存在多语言表，则拷贝默认多语言表
             if (File.Exists(languageFile) == false)
@@ -183,23 +418,25 @@ namespace TEngine.Editor.ExcelTool
                 ShowFileProgress(fileIndex, files.Length, Path.GetFileName(item));
                 GetExcelData(ctx, item);
             }
+            return true;
         }
-        
-        // 新增：单独的构建方法
-        private static void BuildExcelData(ExcelExportContext ctx, bool buildScript = true, bool buildBytes = true, bool buildLanguage = true, bool isDelete = false)
+
+        // 阶段 1 & 2：写代码（不删旧文件）+ 写 bytes（不清扫、不刷新）+ 写多语言
+        private static bool BuildExcelData(ExcelExportContext ctx, bool buildScript = true, bool buildBytes = true, bool buildLanguage = true)
         {
-            //1.生成c#代码
+            //1.生成c#代码（阶段 1：始终合并注册表，不删除旧文件）
             if (buildScript)
             {
                 EditorUtility.DisplayProgressBar("导表进度", "正在生成代码...", 0.7f);
-                GenerateCodeFiles(ctx, ctx.DataDict.Keys, isDelete);
+                GenerateCodeFiles(ctx, ctx.DataDict.Keys, isDelete: false);
             }
 
-            //2.生成二进制数据文件
+            //2.生成二进制数据文件（延迟清扫与 Refresh 到阶段 3 末尾）
+            bool allBytesWritten = true;
             if (buildBytes)
             {
                 EditorUtility.DisplayProgressBar("导表进度", "正在写入bytes...", 0.85f);
-                ConfigBinaryWriter.Serialize(ctx, ctx.DataDict.Keys);
+                allBytesWritten = ConfigBinaryWriter.Serialize(ctx, ctx.DataDict.Keys, sweepOrphans: false, refreshAssetDatabase: false, result: ctx.Result, protectedStems: ProtectedOrphanStems);
             }
             if (buildLanguage)
             {
@@ -207,6 +444,7 @@ namespace TEngine.Editor.ExcelTool
                 LocalizationExporter.SaveLanguageExcelData(ctx, languageFile);
                 LocalizationExporter.SerializeLanguage(ctx);
             }
+            return allBytesWritten;
         }
 
         //读表数据
@@ -230,7 +468,10 @@ namespace TEngine.Editor.ExcelTool
             catch (Exception e)
             {
                 Log.Error($"错误信息： {e}");
-                EditorUtility.DisplayDialog("注意！！！", $"\n表：{fileName}\n 错误信息:{e}！", "确定");
+                if (ctx.ShowDialogs)
+                {
+                    EditorUtility.DisplayDialog("注意！！！", $"\n表：{fileName}\n 错误信息:{e}！", "确定");
+                }
                 throw new ValidationException($"请关闭 {fileName} 后再导表！");
             }
 
@@ -279,18 +520,21 @@ namespace TEngine.Editor.ExcelTool
                     GenerateCodeFiles(ctx, loadedClassNames, isDelete);
 
                     EditorUtility.DisplayProgressBar("导表进度", "正在写入bytes...", 0.85f);
-                    ConfigBinaryWriter.Serialize(ctx, loadedClassNames);
+                    ConfigBinaryWriter.Serialize(ctx, loadedClassNames, sweepOrphans: false, refreshAssetDatabase: true, result: ctx.Result);
                 }
 
                 EditorUtility.DisplayProgressBar("导表进度", "正在刷新资源...", 0.95f);
                 LocalizationExporter.SaveLanguageExcelData(ctx, languageFile);
                 LocalizationExporter.SerializeLanguage(ctx);
 
-                var result = new ExcelExportResult();
-                result.TableCount = loadedClassNames.Count;
-                result.GeneratedFileCount = ctx.DataDict.Count;
-                result.LogAllToConsole();
-                result.ShowDialog();
+                ctx.Result.TableCount = loadedClassNames.Count;
+                ctx.Result.GeneratedFileCount = ctx.DataDict.Count;
+                Log.Info("[GenerateSingleSheet] 非全量导出，未做孤儿清扫");
+                ctx.Result.LogAllToConsole();
+                if (ctx.ShowDialogs)
+                {
+                    ctx.Result.ShowDialog();
+                }
             }
             finally
             {
@@ -475,47 +719,121 @@ namespace TEngine.Editor.ExcelTool
         }
 
 
-        private static void DeleteManagedGeneratedCodeFiles(string directory)
+        /// <summary>
+        /// 阶段 3b（仅 Gate J 通过后执行）：
+        /// ① 先以 rebuildAll=true 原子覆写 ConfigTableRegistry.cs（保留白名单 ProtectedOrphanStems 中且类文件仍存在的条目）；
+        /// ② 再清扫 GameConfig/ (*Config.cs / *Item.cs) 与 Report/Generated/ (*Uncompressed.cs) 中不在清单且不在白名单内的自动生成孤儿类。
+        /// 先缩注册表再删类，避免中途中断导致 CS0246 编译错。
+        /// </summary>
+        private static void SweepOrphanCodeAndRebuildRegistry(ExcelExportContext ctx, IEnumerable<string> activeClassNames)
         {
-            if (!Directory.Exists(directory)) return;
+            var keepStems = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (activeClassNames != null)
+            {
+                foreach (var className in activeClassNames)
+                {
+                    if (!string.IsNullOrEmpty(className))
+                    {
+                        keepStems.Add(className);
+                    }
+                }
+            }
 
-            foreach (var file in Directory.GetFiles(directory, "*.cs"))
+            if (keepStems.Count == 0)
+            {
+                ctx.Result.Error("SweepOrphanCodeAndRebuildRegistry 拒绝空表清单，已中止代码清扫与注册表重建。");
+                return;
+            }
+
+            var scriptFolder = Path.Combine(Application.dataPath, ExcelExportContext.ScriptFolder);
+            string registryCode = ConfigTableRegistryGenerator.Build(scriptFolder, keepStems, rebuildAll: true, protectedStems: ProtectedOrphanStems);
+            string registryFinalPath = ConfigTableRegistryGenerator.GetRegistryPath(scriptFolder);
+            string registryTempPath = registryFinalPath + ".tmp";
+            try
+            {
+                File.WriteAllText(registryTempPath, registryCode);
+                AtomicReplaceFile(registryTempPath, registryFinalPath);
+            }
+            finally
+            {
+                if (File.Exists(registryTempPath))
+                {
+                    File.Delete(registryTempPath);
+                }
+            }
+
+            SweepOrphanCodeFiles(scriptFolder, keepStems, new[] { "Config.cs", "Item.cs" }, ctx.Result);
+            SweepOrphanCodeFiles(Path.Combine(Application.dataPath, UncompressedScriptFolder), keepStems, new[] { "Uncompressed.cs" }, ctx.Result);
+        }
+
+        private static List<string> CollectOrphanCodeCandidates(string directory, HashSet<string> keepStems, string[] managedSuffixes)
+        {
+            var candidates = new List<string>();
+            if (!Directory.Exists(directory))
+            {
+                return candidates;
+            }
+
+            foreach (var file in Directory.GetFiles(directory, "*.cs", SearchOption.TopDirectoryOnly))
             {
                 var fileName = Path.GetFileName(file);
-                // 压缩版类 *Config.cs/*Item.cs（运行时 GameProto）+ 无缓存版 *Uncompressed.cs（Editor-only）
-                if (!fileName.EndsWith("Config.cs") && !fileName.EndsWith("Item.cs") && !fileName.EndsWith("Uncompressed.cs"))
+                string matchedSuffix = null;
+                foreach (var suffix in managedSuffixes)
+                {
+                    if (fileName.EndsWith(suffix, StringComparison.Ordinal))
+                    {
+                        matchedSuffix = suffix;
+                        break;
+                    }
+                }
+                if (matchedSuffix == null)
                 {
                     continue;
                 }
 
+                var stem = fileName.Substring(0, fileName.Length - matchedSuffix.Length);
+                if (keepStems.Contains(stem) || ProtectedOrphanStems.Contains(stem))
+                {
+                    continue;
+                }
+
+                // 统一用 GeneratedCodeMarker（"<auto-generated by ExcelTool>"）识别自动生成文件，不误删手写文件。
                 var content = File.ReadAllText(file);
-                // 统一用 GeneratedCodeMarker（"<auto-generated by ExcelTool>"）识别自动生成文件。
-                // 压缩版 *Item.cs 文件头是 "// " + GeneratedCodeMarker；
-                // 无缓存版 *Uncompressed.cs 文件头是 "// <auto-generated by ExcelTool - Editor-only, ...>"，
-                // 包含 GeneratedCodeMarker 子串。手写文件不含此标记，不会被误删。
                 if (!content.Contains(ScriptGenerator.GeneratedCodeMarker))
                 {
                     continue;
                 }
 
-                File.Delete(file);
+                candidates.Add(file);
+            }
+            return candidates;
+        }
+
+        private static void SweepOrphanCodeFiles(string directory, HashSet<string> keepStems, string[] managedSuffixes, ExcelExportResult result)
+        {
+            var candidates = CollectOrphanCodeCandidates(directory, keepStems, managedSuffixes);
+            foreach (var file in candidates)
+            {
+                var fileName = Path.GetFileName(file);
+                try
+                {
+                    File.Delete(file);
+                    result.SweptOrphanCodeCount++;
+                    result.SweptOrphanFiles.Add(fileName);
+                    result.Warning($"已清扫孤儿代码: {fileName}", filePath: file);
+                }
+                catch (Exception e)
+                {
+                    result.Warning($"清扫孤儿代码失败: {fileName} ({e.Message})", filePath: file);
+                }
             }
         }
 
-        // 生成代码文件
+        // 生成代码文件（阶段 1：只写新/更新文件与合并版注册表，不再在写前删旧文件；孤儿清扫与注册表收缩由阶段 3b 负责）
         public static void GenerateCodeFiles(ExcelExportContext ctx, IEnumerable<string> selectedSheets, bool isDelete)
         {
             var templatePath = Path.Combine(Application.dataPath, "Editor/ExcelTool/TableBase.txt");
             var templateContent = File.ReadAllText(templatePath);
-            //在指定目录下生成代码，此目录不可更改
-            //1.先删除旧代码
-            //2.生成新的CS文件
-            if (isDelete)
-            {
-                DeleteManagedGeneratedCodeFiles(Path.Combine(Application.dataPath, ExcelExportContext.ScriptFolder));
-                // 无缓存版类目录（Editor-only）也要清理旧文件，避免重命名/删表后残留孤儿类导致编译错
-                DeleteManagedGeneratedCodeFiles(Path.Combine(Application.dataPath, UncompressedScriptFolder));
-            }
 
             var tempFiles = new List<(string tempPath, string finalPath)>();
             try
@@ -561,20 +879,18 @@ namespace TEngine.Editor.ExcelTool
                     }
                 }
 
-                // 注册表与表类同批生成：与既有条目合并（单表导出不丢注册），temp+rename 与表文件同批落盘
+                // 注册表与表类同批生成：阶段 1 始终合并既有条目（rebuildAll: false），temp+AtomicReplaceFile 原子落盘
                 var registryScriptFolder = Path.Combine(Application.dataPath, ExcelExportContext.ScriptFolder);
-                string registryCode = ConfigTableRegistryGenerator.Build(registryScriptFolder, selectedSheets);
+                string registryCode = ConfigTableRegistryGenerator.Build(registryScriptFolder, selectedSheets, rebuildAll: false);
                 string registryFinalPath = ConfigTableRegistryGenerator.GetRegistryPath(registryScriptFolder);
                 string registryTempPath = registryFinalPath + ".tmp";
                 File.WriteAllText(registryTempPath, registryCode);
                 tempFiles.Add((registryTempPath, registryFinalPath));
 
-                // 第二遍：全部成功后 rename 覆盖目标文件
+                // 第二遍：全部成功后原子替换目标文件
                 foreach (var (tempPath, finalPath) in tempFiles)
                 {
-                    if (File.Exists(finalPath))
-                        File.Delete(finalPath);
-                    File.Move(tempPath, finalPath);
+                    AtomicReplaceFile(tempPath, finalPath);
                 }
             }
             finally
@@ -590,6 +906,24 @@ namespace TEngine.Editor.ExcelTool
 
         // 新增：生成选中项的公共方法
         public static void GenerateSelectedSheets(ExcelExportContext ctx, IEnumerable<string> selectedSheets, bool isDelete)
+        {
+            GenerateSelectedSheetsCore(ctx, selectedSheets, isDelete, showDialog: true);
+        }
+
+        /// <summary>
+        /// AI/自动化专用：按文件名导出（结果弹窗不弹，进度条保留），自建导出上下文，返回结果对象可编程读取
+        /// （Success/TableCount/GeneratedFileCount/Issues）。fileNames 为表仓内文件名（如 "Goods.xlsx"，
+        /// 该文件的全部 sheet 一次导出）。MCP execute_code 可直接调用。
+        /// </summary>
+        public static ExcelExportResult ExportSheetsSilent(IEnumerable<string> fileNames, bool useSharedCache = true)
+        {
+            var ctx = CreateExportContext(useSharedCache);
+            ctx.ShowDialogs = false;
+            return GenerateSelectedSheetsCore(ctx, fileNames, isDelete: false, showDialog: false);
+        }
+
+        /// <summary>按文件导出实现内核。showDialog=false 时不弹结果窗（AI/自动化调用用，结果经返回值读取）。</summary>
+        private static ExcelExportResult GenerateSelectedSheetsCore(ExcelExportContext ctx, IEnumerable<string> selectedSheets, bool isDelete, bool showDialog)
         {
             try
             {
@@ -631,23 +965,33 @@ namespace TEngine.Editor.ExcelTool
                 GenerateCodeFiles(ctx, selectedClassNames, isDelete);
 
                 EditorUtility.DisplayProgressBar("导表进度", "正在写入bytes...", 0.85f);
-                ConfigBinaryWriter.Serialize(ctx, selectedClassNames);
+                ConfigBinaryWriter.Serialize(ctx, selectedClassNames, sweepOrphans: false, refreshAssetDatabase: true, result: ctx.Result);
 
                 EditorUtility.DisplayProgressBar("导表进度", "正在刷新资源...", 0.95f);
                 LocalizationExporter.SaveLanguageExcelData(ctx, languageFile);
                 LocalizationExporter.SerializeLanguage(ctx);
 
-                var result = new ExcelExportResult();
-                result.TableCount = selectedClassNames.Count;
-                result.GeneratedFileCount = ctx.DataDict.Count;
+                ctx.Result.TableCount = selectedClassNames.Count;
+                ctx.Result.GeneratedFileCount = ctx.DataDict.Count;
                 Debug.Log($"[GenerateSelectedSheets] 选中 {enumerable.Length} 个文件, 解析到 {selectedClassNames.Count} 个类名, DataDict 中有 {ctx.DataDict.Count} 个表");
-                result.LogAllToConsole();
-                result.ShowDialog();
+                Log.Info("[GenerateSelectedSheets] 非全量导出，未做孤儿清扫");
+                ctx.Result.LogAllToConsole();
+                if (showDialog && ctx.ShowDialogs)
+                    ctx.Result.ShowDialog();
+            }
+            catch (Exception e)
+            {
+                ctx.Result.Error(e.ToString());
+                ctx.Result.LogAllToConsole();
+                if (showDialog && ctx.ShowDialogs)
+                    ctx.Result.ShowDialog();
             }
             finally
             {
                 EditorUtility.ClearProgressBar();
             }
+
+            return ctx.Result;
         }
     }
 }

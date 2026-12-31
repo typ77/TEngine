@@ -16,7 +16,7 @@ namespace TEngine.Editor.ExcelTool
     {
         /// <summary>
         /// 生成文件名。文件名不以 Config/Item 结尾，天然规避
-        /// DeleteManagedGeneratedCodeFiles 的托管生成文件清理（只删 *Config.cs/*Item.cs/*Uncompressed.cs）。
+        /// CollectOrphanCodeCandidates 的托管生成文件清理（只删 *Config.cs/*Item.cs/*Uncompressed.cs）。
         /// </summary>
         public const string FileName = "ConfigTableRegistry.cs";
 
@@ -29,16 +29,39 @@ namespace TEngine.Editor.ExcelTool
             => Path.Combine(scriptFolder, FileName);
 
         /// <summary>
-        /// 构建注册表源码。selectedClassNames 为本次导出的 sheet 类名（不带 Config 后缀），
-        /// 与既有文件中的条目合并去重，按名称排序输出。
+        /// 构建注册表源码。selectedClassNames 为本次导出的 sheet 类名（不带 Config 后缀）。
+        /// rebuildAll=false（默认）时与既有文件中的条目合并去重（单表/阶段1导出不丢注册）；
+        /// rebuildAll=true（阶段 3b Gate J 通过后）仅保留本次清单与 protectedStems 白名单中的既有条目，
+        /// 且拒绝空清单输入防止清空注册表。
         /// </summary>
-        public static string Build(string scriptFolder, IEnumerable<string> selectedClassNames)
+        public static string Build(string scriptFolder, IEnumerable<string> selectedClassNames, bool rebuildAll = false, IEnumerable<string> protectedStems = null)
         {
-            var names = new HashSet<string>();
+            var selectedList = new List<string>();
+            if (selectedClassNames != null)
+            {
+                foreach (var className in selectedClassNames)
+                {
+                    if (!string.IsNullOrEmpty(className))
+                    {
+                        selectedList.Add(className);
+                    }
+                }
+            }
 
-            // 1. 既有条目：单表导出/部分导出时保住其余表的注册。
-            //    仅当该表的类文件仍存在才保留——删表后 isDelete 全量重导时类文件已被清理，
-            //    残留条目会指向不存在的类导致编译错（isDelete=false 时孤儿类文件尚在，条目随文件保留）。
+            if (rebuildAll && selectedList.Count == 0)
+            {
+                throw new InvalidOperationException("ConfigTableRegistryGenerator.Build: rebuildAll 拒绝空表清单，防止清空注册表。");
+            }
+
+            var protectedSet = protectedStems != null
+                ? new HashSet<string>(protectedStems.Where(s => !string.IsNullOrEmpty(s)), StringComparer.OrdinalIgnoreCase)
+                : null;
+
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            // 1. 既有条目：
+            //    - rebuildAll=false：单表导出/阶段 1 合并写入时保住其余表的注册（要求对应 *Item.cs 仍存在）。
+            //    - rebuildAll=true ：仅保留显式白名单 protectedStems 中且 *Item.cs 仍存在的条目，其余全部收缩。
             var existingPath = GetRegistryPath(scriptFolder);
             if (File.Exists(existingPath))
             {
@@ -53,6 +76,10 @@ namespace TEngine.Editor.ExcelTool
                     var stem = name.EndsWith("Config", StringComparison.Ordinal)
                         ? name.Substring(0, name.Length - "Config".Length)
                         : name;
+                    if (rebuildAll && (protectedSet == null || !protectedSet.Contains(stem)))
+                    {
+                        continue;
+                    }
                     if (File.Exists(Path.Combine(scriptFolder, stem + "Item.cs")))
                     {
                         names.Add(name);
@@ -60,14 +87,12 @@ namespace TEngine.Editor.ExcelTool
                 }
             }
 
-            // 2. 本次导出的表：sheet 类名 + Config 后缀 = 表类名 = bytes 文件名
-            foreach (var className in selectedClassNames)
+            // 2. 本次导出的表：sheet 类名 + Config 后缀 = 表类名 = bytes 文件名（覆盖旧大小写）
+            foreach (var className in selectedList)
             {
-                if (string.IsNullOrEmpty(className))
-                {
-                    continue;
-                }
-                names.Add(className + "Config");
+                var fullName = className + "Config";
+                names.Remove(fullName);
+                names.Add(fullName);
             }
 
             var sb = new StringBuilder(4096 + names.Count * 96);

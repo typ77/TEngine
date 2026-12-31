@@ -23,14 +23,16 @@ namespace TEngine.Editor.ExcelTool
         #region 公共方法
 
         /// <summary>
-        /// 序列化对象
+        /// 序列化对象。返回本次 selectedSheets 中所有存在数据的表是否均成功落盘。
         /// </summary>
-        public static void Serialize(ExcelExportContext ctx, IEnumerable<string> selectedSheets)
+        public static bool Serialize(ExcelExportContext ctx, IEnumerable<string> selectedSheets, bool sweepOrphans = false, bool refreshAssetDatabase = true, ExcelExportResult result = null, IEnumerable<string> protectedStems = null)
         {
+            var activeResult = result ?? ctx?.Result;
             if (ctx.DataDict.Count == 0)
             {
+                activeResult?.Error("没有可序列化的数据，请先加载Excel数据");
                 Log.Error("没有可序列化的数据，请先加载Excel数据");
-                return;
+                return false;
             }
 
             // 压缩版 bytes 写运行时目录（玩家热更包）；未压缩版写到 Editor-only 目录，
@@ -40,23 +42,131 @@ namespace TEngine.Editor.ExcelTool
                 : Path.Combine(Application.dataPath, "Editor/ExcelTool/Report/GeneratedBytes");
             Directory.CreateDirectory(outputPath);
 
+            bool allSucceeded = true;
+            var writtenSheets = new List<string>();
             foreach (var className in selectedSheets)
             {
                 if (ctx.DataDict.TryGetValue(className, out var dataList))
                 {
-                    WriteByteFile(ctx, className, dataList, outputPath);
+                    if (WriteByteFile(ctx, className, dataList, outputPath, isConfig: true, result: activeResult))
+                    {
+                        writtenSheets.Add(className);
+                    }
+                    else
+                    {
+                        allSucceeded = false;
+                    }
                 }
             }
 
-            EditorUtility.DisplayProgressBar("导表进度", "正在刷新资源...", 0.95f);
-            AssetDatabase.Refresh();
-            Log.Info($"成功序列化{ctx.DataDict.Count}个数据表到{outputPath}");
+            if (sweepOrphans && ctx.UseSharedCache && allSucceeded && (activeResult == null || !activeResult.HasErrors))
+            {
+                SweepOrphanBytes(outputPath, writtenSheets, activeResult, protectedStems);
+                if (activeResult != null)
+                {
+                    activeResult.OrphanSweepExecuted = true;
+                }
+            }
+
+            if (refreshAssetDatabase)
+            {
+                EditorUtility.DisplayProgressBar("导表进度", "正在刷新资源...", 0.95f);
+                AssetDatabase.Refresh();
+            }
+            Log.Info($"成功序列化{writtenSheets.Count}/{ctx.DataDict.Count}个数据表到{outputPath}");
+            return allSucceeded;
         }
 
         /// <summary>
-        /// 写入整个二进制文件
+        /// 清扫输出目录顶层中不在本次全量清单且不在保护白名单内的 *Config.bytes 孤儿文件。
+        /// 后缀严格按 Ordinal 匹配 "Config.bytes"（绝不误删 .bak 备份）；
+        /// keepFiles 与 protectedFiles 按 OrdinalIgnoreCase 匹配（兼容 NTFS 仅改大小写场景）。
         /// </summary>
-        public static void WriteByteFile(ExcelExportContext ctx, string className, List<ConfigData[]> dataList, string outputPath, bool isConfig = true, ExcelExportResult result = null)
+        internal static void SweepOrphanBytes(string outputPath, IEnumerable<string> activeClassNames, ExcelExportResult result = null, IEnumerable<string> protectedStems = null)
+        {
+            if (string.IsNullOrEmpty(outputPath) || !Directory.Exists(outputPath))
+            {
+                return;
+            }
+
+            var keepFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (activeClassNames != null)
+            {
+                foreach (var className in activeClassNames)
+                {
+                    if (!string.IsNullOrEmpty(className))
+                    {
+                        keepFiles.Add($"{className}Config.bytes");
+                    }
+                }
+            }
+
+            // 硬门禁：空清单直接拒绝清扫
+            if (keepFiles.Count == 0)
+            {
+                const string msg = "SweepOrphanBytes 拒绝空表清单，已中止清扫。";
+                if (result != null) result.Error(msg);
+                else Log.Error(msg);
+                return;
+            }
+
+            var protectedFiles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (protectedStems != null)
+            {
+                foreach (var stem in protectedStems)
+                {
+                    if (!string.IsNullOrEmpty(stem))
+                    {
+                        protectedFiles.Add($"{stem}Config.bytes");
+                    }
+                }
+            }
+
+            var candidates = new List<string>();
+            foreach (var file in Directory.GetFiles(outputPath, "*", SearchOption.TopDirectoryOnly))
+            {
+                var fileName = Path.GetFileName(file);
+                if (!fileName.EndsWith("Config.bytes", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+                if (keepFiles.Contains(fileName) || protectedFiles.Contains(fileName))
+                {
+                    continue;
+                }
+                candidates.Add(file);
+            }
+
+            foreach (var file in candidates)
+            {
+                var fileName = Path.GetFileName(file);
+                try
+                {
+                    File.Delete(file);
+                    if (result != null)
+                    {
+                        result.SweptOrphanBytesCount++;
+                        result.SweptOrphanFiles.Add(fileName);
+                        result.Warning($"已清扫孤儿 bytes: {fileName}", filePath: file);
+                    }
+                    else
+                    {
+                        Log.Warning($"[SweepOrphanBytes] 已清扫孤儿 bytes: {fileName}");
+                    }
+                }
+                catch (Exception e)
+                {
+                    var warnMsg = $"清扫孤儿 bytes 失败: {fileName} ({e.Message})";
+                    if (result != null) result.Warning(warnMsg, filePath: file);
+                    else Log.Warning($"[SweepOrphanBytes] {warnMsg}");
+                }
+            }
+        }
+
+        /// <summary>
+        /// 写入整个二进制文件。成功落盘返回 true；索引类型非法等提前跳过返回 false。
+        /// </summary>
+        public static bool WriteByteFile(ExcelExportContext ctx, string className, List<ConfigData[]> dataList, string outputPath, bool isConfig = true, ExcelExportResult result = null)
         {
             var headByteBuf = new ByteBuf();
             var dataByteBuf = new ByteBuf();
@@ -88,10 +198,11 @@ namespace TEngine.Editor.ExcelTool
                 dataByteBuf.WriterIndex = dataStartOffset; // 现在可以安全设置偏移量
                 // 分离普通数据和集合数据
                 var (primitiveData, collectionData) = SeparateDataTypes(dataRow, className, ctx.SharedCacheInfos);
+                bool showDialogs = ctx == null || ctx.ShowDialogs;
                 // 写入普通数据
-                WritePrimitiveData(dataByteBuf, primitiveData, className, id, ctx.SharedCacheInfos);
+                WritePrimitiveData(dataByteBuf, primitiveData, className, id, ctx.SharedCacheInfos, showDialogs);
                 // 写入集合数据
-                WriteCollectionData(dataByteBuf, collectionData, className, id, ctx.SharedCacheInfos);
+                WriteCollectionData(dataByteBuf, collectionData, className, id, ctx.SharedCacheInfos, showDialogs);
 
                 dataStartOffset = dataByteBuf.WriterIndex; // 更新下一条内容起始位置
             }
@@ -106,7 +217,7 @@ namespace TEngine.Editor.ExcelTool
                         result.Error($"Invalid key type '{indexType}' for table", null, className, fieldName: "Id");
                     else
                         Log.Error($"{className}的索引类型{indexType}不是索引类型，请检查！");
-                    return;
+                    return false;
                 }
                 keyType = indexType.ToLower();
             }
@@ -160,9 +271,7 @@ namespace TEngine.Editor.ExcelTool
             try
             {
                 File.WriteAllBytes(tempPath, headByteBuf.CopyData());
-                if (File.Exists(filePath))
-                    File.Delete(filePath);
-                File.Move(tempPath, filePath);
+                ExcelDataTool.AtomicReplaceFile(tempPath, filePath);
             }
             finally
             {
@@ -170,6 +279,7 @@ namespace TEngine.Editor.ExcelTool
                     File.Delete(tempPath);
             }
 
+            return true;
         }
 
         #endregion
@@ -522,7 +632,7 @@ namespace TEngine.Editor.ExcelTool
         #endregion
 
         // 写入普通数据
-        private static void WritePrimitiveData(ByteBuf byteBuf, List<ConfigData> primitiveData, string className, string id, Dictionary<string, List<FieldSharedCacheInfo>> sharedCacheInfos)
+        private static void WritePrimitiveData(ByteBuf byteBuf, List<ConfigData> primitiveData, string className, string id, Dictionary<string, List<FieldSharedCacheInfo>> sharedCacheInfos, bool showDialogs = true)
         {
             foreach (var data in primitiveData)
             {
@@ -549,15 +659,18 @@ namespace TEngine.Editor.ExcelTool
                 }
                 catch (Exception e)
                 {
-                    EditorUtility.DisplayDialog("注意！！！", $"\n普通数据导表错误表名:{className} 表字段名:{data.Name} 索引id：{id} 数据：{data.Data}\n" +
-                                                             $" 错误信息{e}", "确定");
+                    if (showDialogs)
+                    {
+                        EditorUtility.DisplayDialog("注意！！！", $"\n普通数据导表错误表名:{className} 表字段名:{data.Name} 索引id：{id} 数据：{data.Data}\n" +
+                                                                 $" 错误信息{e}", "确定");
+                    }
                     throw new ExcelExportException($"导表错误 错误信息{e}", className);
                 }
             }
         }
 
         // 写入集合数据
-        private static void WriteCollectionData(ByteBuf byteBuf, List<ConfigData> collectionData, string className, string id, Dictionary<string, List<FieldSharedCacheInfo>> sharedCacheInfos)
+        private static void WriteCollectionData(ByteBuf byteBuf, List<ConfigData> collectionData, string className, string id, Dictionary<string, List<FieldSharedCacheInfo>> sharedCacheInfos, bool showDialogs = true)
         {
             foreach (var data in collectionData)
             {
@@ -585,8 +698,11 @@ namespace TEngine.Editor.ExcelTool
                 }
                 catch (Exception e)
                 {
-                    EditorUtility.DisplayDialog("注意！！！", $"\n集合数据导表错误\n表名:{className} 表字段名:{data.Name} 索引id：{id} 数据：{data.Data}\n" +
-                                                             $" 错误信息{e}", "确定");
+                    if (showDialogs)
+                    {
+                        EditorUtility.DisplayDialog("注意！！！", $"\n集合数据导表错误\n表名:{className} 表字段名:{data.Name} 索引id：{id} 数据：{data.Data}\n" +
+                                                                 $" 错误信息{e}", "确定");
+                    }
                     throw new ExcelExportException($"导表错误 错误信息{e}", className);
                 }
             }

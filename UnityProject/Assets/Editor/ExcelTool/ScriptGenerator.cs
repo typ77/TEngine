@@ -575,6 +575,7 @@ namespace TEngine.Editor.ExcelTool
         private string GetContainerString(string type, string propertyName, bool container = false)
         {
             var sbProperty = new StringBuilder();
+            string csName = SchemaValidator.EscapeCSharpIdentifier(propertyName);
 
             // 检查该字段是否启用了共享缓存
             bool isSharedCacheEnabled = IsSharedCacheEnabled(propertyName);
@@ -591,7 +592,7 @@ namespace TEngine.Editor.ExcelTool
             {
                 if (!container) return string.Empty;
                 var innerType = type.Substring(0, type.Length - 2);
-                sbProperty.Append($"\t\t\t{{var n = Math.Min(byteBuf.ReadSize(), byteBuf.Size);{propertyName}=new {innerType}[n]; for (var i = 0; i < n; i++){{{propertyName}[i]={PropertyDeserialize(innerType)};}}}}\n");
+                sbProperty.Append($"\t\t\t{{var n = Math.Min(byteBuf.ReadSize(), byteBuf.Size);{csName}=new {innerType}[n]; for (var i = 0; i < n; i++){{{csName}[i]={PropertyDeserialize(innerType)};}}}}\n");
             }
             else if (type.StartsWith(SupportType.ValueTuple, StringComparison.OrdinalIgnoreCase) && type.EndsWith(">"))
             {
@@ -613,37 +614,37 @@ namespace TEngine.Editor.ExcelTool
 
                 // Create the ValueTuple with all elements
                 string elements = string.Join(", ", elementVariables);
-                sbProperty.AppendLine($"\t\t\t{propertyName} = new {newType}({elements});");
+                sbProperty.AppendLine($"\t\t\t{csName} = new {newType}({elements});");
             }
             else if (type.StartsWith(SupportType.List,StringComparison.OrdinalIgnoreCase) && type.EndsWith(">"))
             {
                 if (!container) return string.Empty;
-                sbProperty.Append($"\t\t\t{{{propertyName}={PropertyDeserialize(type, propertyName,1)}}}\n");
+                sbProperty.Append($"\t\t\t{{{csName}={PropertyDeserialize(type, csName,1)}}}\n");
             }
             else if ((type.StartsWith(SupportType.Dictionary,StringComparison.OrdinalIgnoreCase) || type.StartsWith(SupportType.DictionaryFull,StringComparison.OrdinalIgnoreCase)) && type.EndsWith(">"))
             {
                 if (!container) return string.Empty;
-                sbProperty.Append($"\t\t\t{{{propertyName}={PropertyDeserialize(type, propertyName,1)}}}\n");
+                sbProperty.Append($"\t\t\t{{{csName}={PropertyDeserialize(type, csName,1)}}}\n");
             }
             else if(string.Equals(type, SupportType.RewardObject, StringComparison.OrdinalIgnoreCase))
             {
                 if (!container)return string.Empty;
-                sbProperty.Append($"\t\t\t{propertyName} = new RewardObject(byteBuf);\n");
+                sbProperty.Append($"\t\t\t{csName} = new RewardObject(byteBuf);\n");
             }
             else if(string.Equals(type, SupportType.ConditionObject, StringComparison.OrdinalIgnoreCase))
             {
                 if (!container)return string.Empty;
-                sbProperty.Append($"\t\t\t{propertyName} = new ConditionObject(byteBuf);\n");
+                sbProperty.Append($"\t\t\t{csName} = new ConditionObject(byteBuf);\n");
             }
             else if(string.Equals(type, SupportType.EffectCfgObject, StringComparison.OrdinalIgnoreCase))
             {
                 if (!container)return string.Empty;
-                sbProperty.Append($"\t\t\t{propertyName} = new EffectCfgObject(byteBuf);\n");
+                sbProperty.Append($"\t\t\t{csName} = new EffectCfgObject(byteBuf);\n");
             }
             else if(string.Equals(type, SupportType.GradedPriceObject, StringComparison.OrdinalIgnoreCase))
             {
                 if (!container)return string.Empty;
-                sbProperty.Append($"\t\t\t{propertyName} = new GradedPriceObject(byteBuf);\n");
+                sbProperty.Append($"\t\t\t{csName} = new GradedPriceObject(byteBuf);\n");
             }
             else if(string.Equals(type, SupportType.LanguageType, StringComparison.OrdinalIgnoreCase))
             {
@@ -653,7 +654,7 @@ namespace TEngine.Editor.ExcelTool
             else
             {
                 if (container)return string.Empty;
-                sbProperty.Append($"\t\t\t{propertyName} = {PropertyDeserialize(type)};\n");
+                sbProperty.Append($"\t\t\t{csName} = {PropertyDeserialize(type)};\n");
             }
             return sbProperty.ToString();
         }
@@ -678,6 +679,7 @@ namespace TEngine.Editor.ExcelTool
             if (string.IsNullOrEmpty(type) || string.IsNullOrEmpty(propertyName))
                 return null;
 
+            string csName = SchemaValidator.EscapeCSharpIdentifier(propertyName);
             _enumSource.Append(PropertyEnum(type, _className, _inputPath));
 
             // 检查是否启用共享缓存（复用 IsSharedCacheEnabled，使 _sharedCacheEnabled 开关生效）
@@ -693,7 +695,7 @@ namespace TEngine.Editor.ExcelTool
                     // 多语言已经优化过，不需要重复优化
                     sbProperty.Append("\t\tprivate int " + "m_"+propertyName.ToLower() + ";\n");
                     sbProperty.Append("\t\tpublic int " + propertyName + "Key =>m_"+propertyName.ToLower() + ";\n");
-                    sbProperty.Append("\t\tpublic " + newType + " " + propertyName + " => ConfigSystem.Instance.GetLanguageString(m_"+ propertyName.ToLower() +");\n");
+                    sbProperty.Append("\t\tpublic " + newType + " " + csName + " => ConfigSystem.Instance.GetLanguageString(m_"+ propertyName.ToLower() +");\n");
                 }
                 else if (enableSharedCache)
                 {
@@ -713,21 +715,21 @@ namespace TEngine.Editor.ExcelTool
                         // 自定义对象：添加静态空实例，所有 -1 都指向同一个空实例
                         sbProperty.Append($"\t\tprivate int _{fieldNameLower}Index;\n");
                         sbProperty.Append($"\t\tprivate static readonly {actualTypeName} _{fieldNameLower}Empty = new {actualTypeName}();\n");
-                        sbProperty.Append($"\t\tpublic {actualTypeName} {propertyName} => _{fieldNameLower}Index < 0 ? _{fieldNameLower}Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
+                        sbProperty.Append($"\t\tpublic {actualTypeName} {csName} => _{fieldNameLower}Index < 0 ? _{fieldNameLower}Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
                     }
                     else if (type.Equals(SupportType.String, StringComparison.OrdinalIgnoreCase) ||
                              type.Equals(SupportType.StringFull, StringComparison.OrdinalIgnoreCase))
                     {
                         // string：空数据返回 string.Empty 而不是 null
                         sbProperty.Append($"\t\tprivate int _{fieldNameLower}Index;\n");
-                        sbProperty.Append($"\t\tpublic {newType} {propertyName} => _{fieldNameLower}Index < 0 ? string.Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
+                        sbProperty.Append($"\t\tpublic {newType} {csName} => _{fieldNameLower}Index < 0 ? string.Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
                     }
                     else if (type.StartsWith(SupportType.List, StringComparison.OrdinalIgnoreCase))
                     {
                         // List<T>：空数据返回 new 空集合而不是 null
                         sbProperty.Append($"\t\tprivate int _{fieldNameLower}Index;\n");
                         sbProperty.Append($"\t\tprivate static readonly {actualTypeName} _{fieldNameLower}Empty = new {actualTypeName}();\n");
-                        sbProperty.Append($"\t\tpublic {actualTypeName} {propertyName} => _{fieldNameLower}Index < 0 ? _{fieldNameLower}Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
+                        sbProperty.Append($"\t\tpublic {actualTypeName} {csName} => _{fieldNameLower}Index < 0 ? _{fieldNameLower}Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
                     }
                     else if (type.StartsWith(SupportType.Dictionary, StringComparison.OrdinalIgnoreCase) ||
                              type.StartsWith(SupportType.DictionaryFull, StringComparison.OrdinalIgnoreCase))
@@ -735,35 +737,35 @@ namespace TEngine.Editor.ExcelTool
                         // Dictionary<TKey, TValue>：空数据返回 new 空字典而不是 null
                         sbProperty.Append($"\t\tprivate int _{fieldNameLower}Index;\n");
                         sbProperty.Append($"\t\tprivate static readonly {actualTypeName} _{fieldNameLower}Empty = new {actualTypeName}();\n");
-                        sbProperty.Append($"\t\tpublic {actualTypeName} {propertyName} => _{fieldNameLower}Index < 0 ? _{fieldNameLower}Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
+                        sbProperty.Append($"\t\tpublic {actualTypeName} {csName} => _{fieldNameLower}Index < 0 ? _{fieldNameLower}Empty : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
                     }
                     else
                     {
                         // 其他值类型保持 default
                         sbProperty.Append($"\t\tprivate int _{fieldNameLower}Index;\n");
-                        sbProperty.Append($"\t\tpublic {newType} {propertyName} => _{fieldNameLower}Index < 0 ? default({newType}) : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
+                        sbProperty.Append($"\t\tpublic {newType} {csName} => _{fieldNameLower}Index < 0 ? default({newType}) : {_className}Config._{fieldNameLower}SharedCache[_{fieldNameLower}Index];\n");
                     }
                 }
                 else if(string.Equals(type, SupportType.RewardObject, StringComparison.OrdinalIgnoreCase))
                 {
-                    sbProperty.Append("\t\tpublic RewardObject " + propertyName + ";\n");
+                    sbProperty.Append("\t\tpublic RewardObject " + csName + ";\n");
                 }
                 else if(string.Equals(type, SupportType.ConditionObject, StringComparison.OrdinalIgnoreCase))
                 {
-                    sbProperty.Append("\t\tpublic ConditionObject " + propertyName + ";\n");
+                    sbProperty.Append("\t\tpublic ConditionObject " + csName + ";\n");
                 }
                 else if(string.Equals(type, SupportType.EffectCfgObject, StringComparison.OrdinalIgnoreCase))
                 {
-                    sbProperty.Append("\t\tpublic EffectCfgObject " + propertyName + ";\n");
+                    sbProperty.Append("\t\tpublic EffectCfgObject " + csName + ";\n");
                 }
                 else if(string.Equals(type, SupportType.GradedPriceObject, StringComparison.OrdinalIgnoreCase))
                 {
-                    sbProperty.Append("\t\tpublic GradedPriceObject " + propertyName + ";\n");
+                    sbProperty.Append("\t\tpublic GradedPriceObject " + csName + ";\n");
                 }
                 else
                 {
                     //sbProperty.Append("\t\t[Preserve]\n");
-                    sbProperty.Append("\t\tpublic " + newType + " " + propertyName + " { get; private set; }\n");
+                    sbProperty.Append("\t\tpublic " + newType + " " + csName + " { get; private set; }\n");
                 }
                 return sbProperty.ToString();
             }
